@@ -40,6 +40,9 @@ class Parameters(BaseModel):
     sole_fit_strength: float = Field(default=0.6, ge=0, le=1)
     hamer: bool = False
     hamer_stride: Literal[1, 2, 3, 4] = 1
+    hand_smooth_strength: float = Field(default=15.0, ge=0, le=50,
+                                        description='Post-HaMeR finger smoothing strength; 0 disables it.')
+    hand_smooth_preset: Literal['off', 'standard', 'strong'] = 'standard'
 
     @field_validator('sam_hand_stride', 'hamer_stride', mode='before')
     @classmethod
