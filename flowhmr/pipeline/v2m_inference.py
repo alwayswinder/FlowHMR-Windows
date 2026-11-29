@@ -1103,6 +1103,8 @@ class V2MInferenceEngine:
                       smoothing_frames: float = 0,
                       hamer: bool = False,
                       hamer_stride: int = 1,
+                      hand_smooth_strength: float = 15.0,
+                      hand_smooth_preset: str = "standard",
                       vggt_frame_interval: int = 1,
                       static_camera: bool = False,
                       person_selector: Callable = None,
@@ -1799,18 +1801,45 @@ class V2MInferenceEngine:
             final_output = self.postprocess.run(output, cancel_check=cancel_check)
         if hamer:
             _pcb(StageName.GENERATION, 100, "动作生成完成")
-            _pcb(StageName.HAMER, 0, "正在启动 HaMeR 手指精修")
+            _pcb(StageName.HAMER, 0, "正在筛选手部关键帧")
 
             def _hamer_progress(current, total, message):
                 if current == total:
                     message = f"正在整理手指精修结果 · {total} / {total} 帧"
                 _pcb(StageName.HAMER, min(99, 100 * current // total), message)
 
-            final_output, report = refine_fingers(
-                working_video, hand_boxes_path, s, final_output, device=self.device,
-                stride=hamer_stride, cancel_check=cancel_check, on_progress=_hamer_progress,
-            )
-            _details(hamer_report=report)
+            from flowhmr.utils.runtime_hand_stabilizer import (
+                masked_hand_boxes, select_hamer_mask, stabilize_final_fingers)
+            if hand_smooth_strength > 0:
+                infer_mask, mask_report = select_hamer_mask(
+                    final_output, hand_boxes_path, self.smpl_mesh,
+                    preset=hand_smooth_preset)
+                _details(hand_skip_report=mask_report)
+                import tempfile
+                masked_file = tempfile.NamedTemporaryFile(
+                    suffix=".npy", prefix="hamer-boxes-", dir=sub_dir, delete=False)
+                masked_file.close()
+                masked_path = Path(masked_file.name)
+                np.save(masked_path, masked_hand_boxes(hand_boxes_path, infer_mask))
+                try:
+                    final_output, report, sparse = refine_fingers(
+                        working_video, masked_path, s, final_output, device=self.device,
+                        stride=hamer_stride, cancel_check=cancel_check, on_progress=_hamer_progress,
+                    )
+                finally:
+                    masked_path.unlink(missing_ok=True)
+                final_output, stabilizer_report = stabilize_final_fingers(
+                    final_output, hand_boxes_path, self.smpl_mesh,
+                    strength=hand_smooth_strength, preset=hand_smooth_preset,
+                    infer_mask=infer_mask, sparse=sparse)
+            else:
+                final_output, report, sparse = refine_fingers(
+                    working_video, hand_boxes_path, s, final_output, device=self.device,
+                    stride=hamer_stride, cancel_check=cancel_check, on_progress=_hamer_progress,
+                )
+                stabilizer_report = {"status": "off", "strength": 0.0,
+                                     "preset": hand_smooth_preset}
+            _details(hamer_report=report, hand_stabilizer=stabilizer_report)
             _pcb(StageName.HAMER, 99, "正在保存手指精修结果")
         if self.postprocess is not None or hamer:
             save_fbx(final_output, length=T, output_path=final_fbx_path,

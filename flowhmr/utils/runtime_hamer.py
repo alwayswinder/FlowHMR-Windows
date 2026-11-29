@@ -201,4 +201,4 @@ def refine_fingers(video_path, hand_boxes_path, start_frame, output, *, device,
               "seconds": round(time.monotonic() - started, 2)}
     print(f"  [hamer] sampled L={report['sampled_left']}, R={report['sampled_right']}; "
           f"covered L={report['left']}/{frames}, R={report['right']}/{frames}; {report['seconds']:.2f}s")
-    return result, report
+    return result, report, {"rotations": rotations, "valid": valid, "sampled": sampled}
