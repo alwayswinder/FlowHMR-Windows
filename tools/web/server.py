@@ -400,6 +400,7 @@ DEFAULT_PARAMS = {
     "correction_floor_m": None, "correction_preset": "strong",
     "sole_fit": True, "sole_fit_strength": SOLE_FIT_REFERENCE_STRENGTH,
     "smoothing_frames": 0.12, "hamer": False, "hamer_stride": 1,  # 0.04 on the 0–1 slider
+    "hand_smooth_strength": 15.0, "hand_smooth_preset": "standard",
     "torso_opt": False, "crossing_opt": False,
 }
 
@@ -496,6 +497,16 @@ def parse_params(src, base=None):
     if preset not in ("normal", "strong"):
         raise UserMessage("脚步锁定须选择标准或加强。", "param_lock")
 
+    try:
+        hand_smooth_strength = float(src.get("hand_smooth_strength", base["hand_smooth_strength"]))
+    except (TypeError, ValueError, OverflowError):
+        raise UserMessage("手部平滑强度须为 0 到 50 的数字。", "param_hand_smooth") from None
+    if not math.isfinite(hand_smooth_strength) or not 0.0 <= hand_smooth_strength <= 50.0:
+        raise UserMessage("手部平滑强度须为 0 到 50 的数字。", "param_hand_smooth")
+    hand_smooth_preset = src.get("hand_smooth_preset", base["hand_smooth_preset"])
+    if hand_smooth_preset not in ("off", "standard", "strong"):
+        raise UserMessage("遮挡与颤动抑制须选择关闭、标准或强力。", "param_hand_smooth_preset")
+
     vggt_interval = number("vggt_interval", int, 0, 120)
     return {
         "seed": number("seed", int, 0, 2 ** 31 - 1),
@@ -507,6 +518,8 @@ def parse_params(src, base=None):
         "smoothing_frames": smoothing,
         "hamer": _to_bool(src.get("hamer"), base["hamer"]),
         "hamer_stride": hamer_stride,
+        "hand_smooth_strength": hand_smooth_strength,
+        "hand_smooth_preset": hand_smooth_preset,
         "vggt_interval": vggt_interval,
         "sam_chunk_size": integer("sam_chunk_size", 1, optional=True),
         "sam_hand_stride": sam_hand_stride,
@@ -1324,6 +1337,8 @@ def run_job(job_id):
         smoothing_frames=params["smoothing_frames"],
         hamer=params["hamer"],
         hamer_stride=params["hamer_stride"],
+        hand_smooth_strength=params["hand_smooth_strength"],
+        hand_smooth_preset=params["hand_smooth_preset"],
         vggt_frame_interval=params["vggt_interval"],
         static_camera=params.get("static_camera", False),
         sam_chunk_size=params.get("sam_chunk_size", DEFAULT_PARAMS["sam_chunk_size"]),

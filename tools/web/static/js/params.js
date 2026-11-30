@@ -32,7 +32,26 @@ export function initParams(defaults, manualBatchDefault, hybridAvailable = false
   const hamer = bindToggle("optHamer");
   const hamerButton = $("optHamer"), hamerStride = $("optHamerStride");
   const hamerSamplingSupported = defaults?.hamer_stride != null;
-  const syncHamer = () => show("hamerSamplingRow", hamerSamplingSupported && !hamerButton.disabled && hamer.get());
+  const handSmoothSlider = $("optHandSmooth"), handSmooth = $("optHandSmoothValue");
+  const handSuppress = $("optHandSuppress");
+  const HAND_SUPPRESS = new Set(["off", "standard", "strong"]);
+  function syncHandSmooth() {
+    const value = handSmooth.valueAsNumber;
+    if (!Number.isFinite(value) || value < 0 || value > 50) return;
+    handSmoothSlider.value = value;
+    setAttr(handSmoothSlider, "aria-valuetext", value === 0 ? m("common.off") : String(value));
+  }
+  handSmoothSlider.addEventListener("input", () => {
+    handSmooth.value = handSmoothSlider.value;
+    syncHandSmooth();
+  });
+  handSmooth.addEventListener("input", syncHandSmooth);
+  const syncHamer = () => {
+    const enabled = !hamerButton.disabled && hamer.get();
+    show("hamerSamplingRow", hamerSamplingSupported && enabled);
+    show("handSmoothRow", enabled);
+    show("handSuppressRow", enabled);
+  };
   hamerButton.addEventListener("click", syncHamer);
   const torso = bindToggle("optTorso"), torsoButton = $("optTorso");
   const crossing = bindToggle("optCrossing");
@@ -114,6 +133,12 @@ export function initParams(defaults, manualBatchDefault, hybridAvailable = false
     torso.set(!torsoButton.disabled && !!p.torso_opt);
     crossing.set(!$("optCrossing").disabled && !!p.crossing_opt);
     hamerStride.value = p.hamer_stride ?? 1;
+    handSmooth.value = Number(p.hand_smooth_strength ?? 15.0);
+    if (!Number.isFinite(handSmooth.valueAsNumber) || handSmooth.valueAsNumber < 0 || handSmooth.valueAsNumber > 50) {
+      handSmooth.value = 15;
+    }
+    syncHandSmooth();
+    handSuppress.value = HAND_SUPPRESS.has(p.hand_smooth_preset) ? p.hand_smooth_preset : "standard";
     samHandStride.value = p.sam_hand_stride ?? 1;
     samBackend.value = p.sam_backend === "hybrid" ? "hybrid" : "gpu";
     syncHamer();
@@ -146,6 +171,8 @@ export function initParams(defaults, manualBatchDefault, hybridAvailable = false
       postprocess: post.get(),
       hamer: !hamerButton.disabled && hamer.get(),
       hamer_stride: Number(hamerStride.value),
+      hand_smooth_strength: Number(handSmooth.valueAsNumber),
+      hand_smooth_preset: HAND_SUPPRESS.has(handSuppress.value) ? handSuppress.value : "standard",
       torso_opt: !torsoButton.disabled && torso.get(),
       crossing_opt: !$("optCrossing").disabled && crossing.get(),
       correction_preset: footLockPreset.value,
@@ -169,6 +196,9 @@ export function initParams(defaults, manualBatchDefault, hybridAvailable = false
     }
     if (!Number.isInteger(out.steps) || out.steps < 1 || out.steps > 100) throw appError("server.param_bounds", { field: m("field.steps"), min: 1, max: 100 });
     if (![1, 2, 4].includes(out.sam_hand_stride)) throw appError("server.param_sam_hand_stride", { field: m("field.sam_hand_stride") });
+    if (!Number.isFinite(out.hand_smooth_strength) || out.hand_smooth_strength < 0 || out.hand_smooth_strength > 50) {
+      throw appError("server.param_hand_smooth");
+    }
     return out;
   };
 
@@ -203,14 +233,14 @@ export function initParams(defaults, manualBatchDefault, hybridAvailable = false
       localStorage.setItem(STORAGE, JSON.stringify(remembered));
     } catch { /* Do not remember an incomplete edit. */ }
   }
-  for (const input of [seed, cfg, stride, steps, samChunk, smoothingSlider, smoothing, soleFitSlider, soleFit]) {
+  for (const input of [seed, cfg, stride, steps, samChunk, smoothingSlider, smoothing, soleFitSlider, soleFit, handSmoothSlider, handSmooth]) {
     input.addEventListener("input", rememberSettings);
   }
   cameraMode.addEventListener("change", () => {
     preferredCamera = cameraMode.value;
     rememberSettings();
   });
-  for (const input of [footLockPreset, hamerStride, samHandStride, samBackend]) input.addEventListener("change", rememberSettings);
+  for (const input of [footLockPreset, hamerStride, samHandStride, samBackend, handSuppress]) input.addEventListener("change", rememberSettings);
   for (const id of ["optPostprocess", "optHamer", "optTorso", "optCrossing", "optSamAuto"]) $(id).addEventListener("click", rememberSettings);
 
   const suggestCorrectionHeight = (report) => {

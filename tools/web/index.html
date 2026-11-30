@@ -196,6 +196,14 @@
           </details>
         </div>
       </div>
+      <hr class="property-divider">
+      <div class="setting-row" title="用 base 检查点多生成一次，只取骨盆、脊柱、颈头和头部的动作，并保持原动作的脚部位置。需要可选的「FlowHMR 躯干模型（base）」，可在「模型」中下载。" data-i18n-title="torso.tooltip">
+        <div>
+          <div class="setting-label" data-i18n="torso.title">躯干动作优化</div>
+          <div class="setting-help" id="torsoHint" data-i18n="torso.hint">略微增加耗时，显著提升扭跨等躯干动作质量</div>
+        </div>
+        <button type="button" class="toggle" id="optTorso" role="switch" aria-label="躯干动作优化" aria-checked="false" aria-describedby="torsoHint" data-i18n-label="torso.title"><span class="toggle-knob"></span></button>
+      </div>
       <div class="setting-row person-setting" title="用 SAM2.1 分割人物、在遮挡时保持身体尺度，并合并被切断的跟踪身份。适合多人交叉、互相遮挡的素材；会增加一次分割的耗时。仅作实验用途。" data-i18n-title="crossing.tooltip">
         <div>
           <div class="setting-label" data-i18n="crossing.title">人物交叉优化（实验性）</div>
@@ -203,6 +211,7 @@
         </div>
         <button type="button" class="toggle" id="optCrossing" role="switch" aria-label="人物交叉优化（实验性）" aria-checked="false" aria-describedby="crossingHint" data-i18n-label="crossing.title"><span class="toggle-knob"></span></button>
       </div>
+      <hr class="property-divider">
       <p class="setting-help" id="rangeSummary"></p>
       <button type="button" class="btn-primary block run-btn" id="btnSubmit" disabled data-i18n="settings.generate">生成 3D 动作</button>
       <div class="generation-options">
@@ -222,13 +231,6 @@
           </div>
           <button type="button" class="toggle" id="optHamer" role="switch" aria-label="HaMeR 手指精修" aria-checked="false" aria-describedby="hamerHint" data-i18n-label="hamer.title"><span class="toggle-knob"></span></button>
         </div>
-        <div class="setting-row" title="用 base 检查点多生成一次，只取骨盆、脊柱、颈头和头部的动作，并保持原动作的脚部位置。需要可选的「FlowHMR 躯干模型（base）」，可在「模型」中下载。" data-i18n-title="torso.tooltip">
-          <div>
-            <div class="setting-label" data-i18n="torso.title">躯干动作优化</div>
-            <div class="setting-help" id="torsoHint" data-i18n="torso.hint">略微增加耗时，显著提升扭跨等躯干动作质量</div>
-          </div>
-          <button type="button" class="toggle" id="optTorso" role="switch" aria-label="躯干动作优化" aria-checked="false" aria-describedby="torsoHint" data-i18n-label="torso.title"><span class="toggle-knob"></span></button>
-        </div>
         <label class="field camera-mode hidden" id="hamerSamplingRow">
           <span data-i18n="hamer.stride">手指采样间隔</span>
           <select class="input" id="optHamerStride" aria-describedby="hamerSamplingHint">
@@ -238,6 +240,23 @@
             <option value="4" data-i18n="hamer.every_four">每 4 帧</option>
           </select>
           <span class="setting-help" id="hamerSamplingHint" data-i18n="hamer.stride_hint">间隔帧用插值补齐；间隔越大，越容易漏掉快速手势。</span>
+        </label>
+        <div class="field camera-mode slider-field hidden" id="handSmoothRow">
+          <label for="optHandSmooth" data-i18n="hamer.smooth_strength">手部平滑强度</label>
+          <div class="slider-control">
+            <input id="optHandSmooth" type="range" min="0" max="50" step="0.5" value="15" aria-describedby="handSmoothHint">
+            <input class="input" id="optHandSmoothValue" type="number" min="0" max="50" step="0.5" value="15" aria-label="精确输入手部平滑强度" aria-describedby="handSmoothHint" data-i18n-label="hamer.smooth_strength_value">
+          </div>
+          <span class="setting-help" id="handSmoothHint" data-i18n="hamer.smooth_strength_hint">0=关闭，日常舞蹈 10 ~ 20，极快甩手或低分辨率视频 25 ~ 40。</span>
+        </div>
+        <label class="field camera-mode hidden" id="handSuppressRow">
+          <span data-i18n="hamer.suppress">遮挡与颤动抑制</span>
+          <select class="input" id="optHandSuppress" aria-describedby="handSuppressHint">
+            <option value="off" data-i18n="hamer.suppress_off">关闭</option>
+            <option value="standard" selected data-i18n="hamer.suppress_standard">标准</option>
+            <option value="strong" data-i18n="hamer.suppress_strong">强力</option>
+          </select>
+          <span class="setting-help" id="handSuppressHint" data-i18n="hamer.suppress_hint">手部遮挡越多，强度应该越大</span>
         </label>
         <hr class="property-divider">
         <div class="setting-row">
