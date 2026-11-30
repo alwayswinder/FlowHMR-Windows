@@ -6,13 +6,14 @@
 
 **[下载 Windows 便携版](https://github.com/xiaoerofficial021-collab/FlowHMR-Windows/releases/latest/download/FlowHMR-Windows.zip)** · [查看发布说明](https://github.com/xiaoerofficial021-collab/FlowHMR-Windows/releases/latest) · [FlowHMR 论文](https://arxiv.org/abs/2610.03691)
 
-## v0.3.9 更新
+## v0.4.0 更新
 
-- **便携版更新。** 从旧版顶栏打开「检查更新」，查看说明并下载安装。也可以手动导入官方便携 ZIP。
-- **当前角色 FBX。** 自定义 FBX 保存并应用重定向后，导出默认选择「当前角色 FBX」。保留角色的原骨架和校正后的动作，蒙皮可选。
-- **FlowHMR FBX（源动作）。** 导出列表标明「源动作」，用于导出源 SMPL-H 骨架和动作。
+- **精简关键帧。** 新增逐骨骼关键帧精简与参数弹窗，可按躯干、手臂、手腕+手指、下肢分别调整容差；只影响精简结果，不修改原始动作。
+- **关键帧通道检查器。** 时间轴展开后按骨骼显示关键帧，支持 X/Y 视窗缩放和平移、中键拖动、绿色播放头和自动翻页；执行精简后自动展开。
+- **多语言与交互。** 补齐关键帧界面的多语言文案；空格播放不再被上一次点击的按钮抢走焦点。
+- **更新体验。** 检查、下载、安装和回滚保持原有流程；已有工程和导出格式不变。
 
-[完整更新说明](docs/release-windows.md) · [上一版 v0.3.8](docs/release-windows-v0.3.8.md)
+[完整更新说明](docs/release-windows.md) · [上一版 v0.3.9](docs/release-windows-v0.3.9.md)
 
 ## 最低配置与支持设备
 
