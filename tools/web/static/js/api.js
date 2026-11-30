@@ -58,6 +58,10 @@ export const deleteJobs = (ids) => json("/api/jobs", {
   body: JSON.stringify(ids ? { ids } : {}),
 });
 export const getJob = (id) => json(`/api/jobs/${id}`);
+export const getReducedKeyframes = (id, signal) => json(`/api/jobs/${id}/reduced-keyframes`, {
+  signal, cache: "no-store",
+});
+export const reduceKeyframes = (id, params = {}) => postJson(`/api/jobs/${id}/reduced-keyframes`, params);
 export const getMeta = (id, signal) => json(`/api/jobs/${id}/meta`, { signal });
 export const getVertices = (id, signal, body = "neutral") => request(`/api/jobs/${id}/vertices?body=${encodeURIComponent(body)}`, { signal }).then((r) => r.arrayBuffer());
 export const getFaces = (id, signal) => request(`/api/jobs/${id}/faces`, { signal }).then((r) => r.arrayBuffer());

@@ -426,8 +426,13 @@
       <div class="downloads">
         <button type="button" class="editor-icon" id="toggleGrid" aria-pressed="true" aria-label="显示地面网格" title="显示地面网格" data-i18n-label="view.grid" data-i18n-title="view.grid"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2h12v12H2zM6 2v12m4-12v12M2 6h12M2 10h12"/></svg></button>
         <button type="button" class="editor-icon" id="toggleWire" aria-pressed="false" aria-label="线框显示" title="线框显示" data-i18n-label="view.wire" data-i18n-title="view.wire"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><ellipse cx="8" cy="8" rx="2.5" ry="6"/><path d="M2 8h12"/></svg></button>
-        <button type="button" class="btn-secondary small hidden" id="dlFbx" disabled data-i18n="export.motion">导出动作</button>
-        <a class="btn-primary small hidden" id="dlNpz" href="#" download title="SMPL-H motion: poses (T,52,3), trans (T,3), betas" data-i18n-title="export.npz_hint">
+        <button type="button" class="btn-secondary small toolbar-action hidden" id="dlFbx" disabled data-i18n="export.motion">导出动作</button>
+        <button type="button" class="btn-primary small toolbar-action hidden" id="btnKeyframes" disabled
+                title="精简关键帧；重复点击不会重复计算" data-i18n-title="keyframes.hint">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 9-7 9-7-9z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+          <span data-i18n="keyframes.button">精简关键帧</span>
+        </button>
+        <a class="btn-primary small toolbar-action hidden" id="dlNpz" href="#" download title="SMPL-H motion: poses (T,52,3), trans (T,3), betas" data-i18n-title="export.npz_hint">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 19h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
           NPZ
         </a>
@@ -491,7 +496,9 @@
           <option value="50">50 FPS</option><option value="60">60 FPS</option><option value="120">120 FPS</option>
         </select>
       </div>
-      <span class="timeline-rate" id="timelineRange">30 FPS</span>
+      <span class="timeline-meta">
+        <span class="timeline-rate" id="timelineRange">30 FPS</span>
+      </span>
     </div>
     <div class="trim-lane" id="trimLane">
       <span class="trim-label" data-i18n="timeline.range">处理区间</span>
@@ -504,9 +511,32 @@
       <label><span data-i18n="timeline.end">止</span> <input id="trimEndValue" type="number" min="1" step="1" placeholder="自动" aria-label="输入处理结束帧，留空自动" disabled data-i18n-placeholder="common.auto" data-i18n-label="timeline.end_input"></label>
       <button type="button" class="btn-secondary small" id="trimFull" title="处理完整人物轨迹" disabled data-i18n-title="timeline.full_hint" data-i18n="timeline.full">全段</button>
     </div>
-    <div class="timeline-track" id="timelineTrack">
+    <div class="timeline-track" id="timelineTrack" tabindex="0">
       <div class="timeline-ticks num" id="timelineTicks" aria-hidden="true"></div>
-      <div class="motion-strip" aria-hidden="true">▧ FlowHMR</div>
+      <div class="motion-strip">
+        <button type="button" tabindex="-1" class="timeline-channels-toggle hidden" id="btnKeyframeChannels" aria-expanded="false"
+                title="展开/收起各通道关键帧（每行一根骨，菱形为关键帧）" aria-label="关键帧通道" data-i18n-title="keyframes.channels_hint" data-i18n-label="keyframes.channels">
+          <span class="timeline-channels-chevron" aria-hidden="true">▸</span>
+        </button>
+        <span class="motion-strip-label">▧ FlowHMR</span>
+        <canvas id="keyframeChannelCanvas" class="keyframe-channel-canvas" hidden></canvas>
+      </div>
+      <div class="timeline-zoom-x hidden" id="keyframeZoomXBar" title="两端拖动缩放，中间拖动平移" aria-label="时间轴横向缩放">
+        <span>X</span>
+        <div class="timeline-zoom-track" id="keyframeZoomXTrack">
+          <div class="timeline-zoom-window" id="keyframeZoomXWindow"></div>
+          <button type="button" class="timeline-zoom-handle" id="keyframeZoomXStart" aria-label="时间轴左边界"></button>
+          <button type="button" class="timeline-zoom-handle" id="keyframeZoomXEnd" aria-label="时间轴右边界"></button>
+        </div>
+      </div>
+      <div class="timeline-zoom-y hidden" id="keyframeZoomYBar" title="两端拖动缩放，中间拖动平移" aria-label="时间轴纵向缩放">
+        <span>Y</span>
+        <div class="timeline-zoom-track" id="keyframeZoomYTrack">
+          <div class="timeline-zoom-window" id="keyframeZoomYWindow"></div>
+          <button type="button" class="timeline-zoom-handle" id="keyframeZoomYStart" aria-label="通道上边界"></button>
+          <button type="button" class="timeline-zoom-handle" id="keyframeZoomYEnd" aria-label="通道下边界"></button>
+        </div>
+      </div>
       <div class="playhead num" id="playhead" aria-hidden="true"></div>
       <input type="range" id="scrub" min="0" max="0" value="0" step="1" aria-label="跳转到动作帧" disabled data-i18n-label="timeline.seek">
     </div>
@@ -716,6 +746,53 @@
     <div class="fbx-export-actions">
       <button class="btn-secondary small" value="cancel" data-i18n="common.cancel">取消</button>
       <button class="btn-primary small" id="fbxConfirm" value="export" data-i18n="common.export">导出</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="keyframeDialog" class="fbx-export-dialog keyframe-dialog" aria-labelledby="keyframeDialogTitle">
+  <form method="dialog">
+    <header class="character-dialog-head">
+      <h3 class="card-title" id="keyframeDialogTitle" data-i18n="keyframes.dialog_title">精简关键帧</h3>
+      <button type="button" class="editor-icon" id="keyframeDialogCancel" value="cancel" aria-label="取消" data-i18n-label="common.cancel">×</button>
+    </header>
+    <p class="setting-help" data-i18n="keyframes.dialog_hint">容差越小，关键帧越多、误差越小；容差越大，压缩越强、误差越大。</p>
+    <div class="keyframe-levels">
+      <fieldset class="keyframe-level">
+        <legend data-i18n="keyframes.level_torso">躯干</legend>
+        <label><span data-i18n="keyframes.tol">容差 (°)</span><input class="input" id="keyframeParamTorso" type="number" min="0.05" max="20" step="0.05" value="1.2"></label>
+      </fieldset>
+      <fieldset class="keyframe-level">
+        <legend data-i18n="keyframes.level_arm">手臂</legend>
+        <label><span data-i18n="keyframes.tol">容差 (°)</span><input class="input" id="keyframeParamArm" type="number" min="0.05" max="20" step="0.05" value="2"></label>
+      </fieldset>
+      <fieldset class="keyframe-level">
+        <legend data-i18n="keyframes.level_wrist_hand">手腕 + 手指</legend>
+        <label><span data-i18n="keyframes.tol">容差 (°)</span><input class="input" id="keyframeParamHand" type="number" min="0.05" max="30" step="0.05" value="4"></label>
+      </fieldset>
+      <fieldset class="keyframe-level">
+        <legend data-i18n="keyframes.level_lower">下肢</legend>
+        <label><span data-i18n="keyframes.tol">容差 (°)</span><input class="input" id="keyframeParamLower" type="number" min="0.05" max="20" step="0.05" value="1.2"></label>
+        <label><span data-i18n="keyframes.contact_tol">接触容差 (°)</span><input class="input" id="keyframeParamContact" type="number" min="0.05" max="20" step="0.05" value="0.9"></label>
+      </fieldset>
+    </div>
+    <input type="hidden" id="keyframeParamRoot" value="8">
+    <div class="keyframe-global-row">
+      <label class="keyframe-snap">
+        <input type="checkbox" id="keyframeParamPreserve" checked>
+        <span data-i18n="keyframes.preserve_snap">保持急停/接触锚点</span>
+      </label>
+      <label class="keyframe-iter">
+        <span data-i18n="keyframes.max_iters">最大迭代次数</span>
+        <input class="input" id="keyframeParamIters" type="number" min="1" max="500" step="1" value="64">
+      </label>
+    </div>
+    <p class="setting-help" data-i18n="keyframes.hierarchy_hint">只调整以上四个层级；未列出的层级保持原参数不变。</p>
+    <p class="error hidden" id="keyframeDialogError" role="alert"></p>
+    <div class="fbx-export-actions">
+      <button type="button" class="btn-secondary small" id="keyframeReset" data-i18n="keyframes.reset_defaults">恢复默认</button>
+      <button type="button" class="btn-secondary small" id="keyframeDialogCancelButton" data-i18n="common.cancel">取消</button>
+      <button type="button" class="btn-primary small" id="keyframeApply" data-i18n="keyframes.start">开始精简</button>
     </div>
   </form>
 </dialog>
