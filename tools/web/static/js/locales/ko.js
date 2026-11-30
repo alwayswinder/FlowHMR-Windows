@@ -799,6 +799,8 @@ export default Object.freeze({
   "server.param_frame_order": "마지막 프레임은 시작 프레임보다 앞설 수 없습니다.",
   "server.param_hamer_stride": "HaMeR 샘플링 간격은 1, 2, 3 또는 4프레임이어야 합니다.",
   "server.param_sam_hand_stride": "SAM 손 샘플링 간격은 매 프레임, 2프레임마다, 4프레임마다 중 하나여야 합니다.",
+  "server.param_hand_smooth": "손 스무딩 강도는 0에서 50 사이의 숫자여야 합니다.",
+  "server.param_hand_smooth_preset": "가림 및 흔들림 억제는 끔, 표준, 강력 중 하나를 선택해야 합니다.",
   "server.param_smoothing": "스무딩 강도는 0 이상의 숫자여야 합니다.",
   "server.param_floor": "유효한 보정 바닥 높이(m)를 입력하세요.",
   "server.param_lock": "발 고정은 표준 또는 강함을 선택하세요.",

@@ -799,6 +799,8 @@ export default Object.freeze({
   "server.param_frame_order": "結束幀不能早於起始幀。",
   "server.param_hamer_stride": "HaMeR 取樣間隔須為 1、2、3 或 4 幀。",
   "server.param_sam_hand_stride": "SAM 手部取樣間隔須為逐幀、每 2 幀或每 4 幀。",
+  "server.param_hand_smooth": "手部平滑強度須為 0 到 50 的數字。",
+  "server.param_hand_smooth_preset": "遮擋與顫動抑制須選擇關閉、標準或強力。",
   "server.param_smoothing": "平滑強度須為大於或等於 0 的數字。",
   "server.param_floor": "請輸入有效的修正地面高度（公尺）。",
   "server.param_lock": "腳步鎖定須選擇標準或加強。",

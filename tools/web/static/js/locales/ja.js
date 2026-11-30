@@ -799,6 +799,8 @@ export default Object.freeze({
   "server.param_frame_order": "終了フレームは開始フレーム以降に指定してください。",
   "server.param_hamer_stride": "HaMeR のサンプリング間隔は 1、2、3、4 フレームのいずれかにしてください。",
   "server.param_sam_hand_stride": "SAM ハンドサンプリング間隔は毎フレーム、2 フレームごと、4 フレームごとのいずれかである必要があります。",
+  "server.param_hand_smooth": "手の平滑化の強さは 0 から 50 の数値にしてください。",
+  "server.param_hand_smooth_preset": "遮蔽・揺れの抑制はオフ、標準、強力のいずれかを選択してください。",
   "server.param_smoothing": "平滑化の強さは 0 以上の数値で指定してください。",
   "server.param_floor": "補正用の地面の高さをメートルで入力してください。",
   "server.param_lock": "足の固定は標準または強めを選択してください。",

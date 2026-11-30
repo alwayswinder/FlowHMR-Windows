@@ -799,6 +799,8 @@ export default Object.freeze({
   "server.param_frame_order": "La dernière image ne peut pas précéder la première.",
   "server.param_hamer_stride": "L’intervalle HaMeR doit être de 1, 2, 3 ou 4 images.",
   "server.param_sam_hand_stride": "L'intervalle d'échantillonnage des mains SAM doit être chaque image, toutes les 2 images ou toutes les 4 images.",
+  "server.param_hand_smooth": "L’intensité du lissage des mains doit être un nombre compris entre 0 et 50.",
+  "server.param_hand_smooth_preset": "La suppression des occlusions et tremblements doit être Désactivé, Standard ou Fort.",
   "server.param_smoothing": "L’intensité du lissage doit être un nombre positif ou nul.",
   "server.param_floor": "Saisissez une hauteur de sol valide, en mètres.",
   "server.param_lock": "Choisissez le verrouillage des pieds Standard ou Renforcé.",
