@@ -267,6 +267,8 @@ JOB_QUEUE = queue.Queue()
 _POSTPROCESS = None
 SELECTIONS = {}           # job_id -> {"event": Event, "people": list[int] | None}
 CANCEL_REQUESTS = set()
+KEYFRAME_COMPUTE = {}          # job_id -> {"status": "running" | "done" | "error", ...}
+KEYFRAME_COMPUTE_LOCK = threading.Lock()
 SELECT_TIMEOUT_S = 600    # MCP jobs have a bounded wait for a person selection.
 ACTIVE_STATUSES = {"queued", "running", "waiting_user", "cancel_requested", "uploading"}
 
@@ -1401,6 +1403,20 @@ def run_job(job_id):
         json.dump(meta, f)
 
     shutil.copy2(result + ".npz", os.path.join(out_root, "motion.npz"))
+    keyframes = None
+    keyframes_error = None
+    try:
+        from flowhmr.utils.runtime_keyframes import compute_and_save_keyframes
+        update_job(job_id, message="正在精简关键帧")
+        keyframes = compute_and_save_keyframes(
+            result + ".npz", out_root, job=motion_job,
+            correction_report=(engine.postprocess.last_report
+                               if engine.postprocess is not None else None),
+            fps=float(meta.get("fps", 30.0)))
+    except Exception as exc:  # Optional analysis must not block the finished motion.
+        keyframes_error = str(exc)
+        print(f"  [keyframes] skipped: {exc}", flush=True)
+    _raise_if_cancelled(job_id)
     if (motion_job.get("fragment_stitching") or {}).get("shared_camera_inputs"):
         from flowhmr.multishot.runtime import bind_linked_camera_inputs
 
@@ -1431,7 +1447,9 @@ def run_job(job_id):
             if s["status"] != "completed":
                 s.update(status="completed", progress=100, end=now, start=s["start"] or now)
         job.update(status="done", progress=100, message="Done", finished=now,
-                   num_frames=meta["num_frames"], has_fbx=has_fbx, camera=camera, correction=correction)
+                   num_frames=meta["num_frames"], has_fbx=has_fbx, camera=camera, correction=correction,
+                   keyframes=keyframes, keyframes_error=keyframes_error,
+                   has_keyframes=bool(keyframes))
         _persist_job_locked(job)
 
 
@@ -3067,6 +3085,186 @@ def api_pmx_motion(job_id):
     response.headers["X-FlowHMR-PMX-Motion"] = json.dumps(
         {**meta, "vrmNeckPitch": VRM_NECK_PITCH}, separators=(",", ":"), allow_nan=False)
     return response
+
+
+def _keyframe_payload(job_id):
+    """Serializable summary of keyframes.npz for the channel inspector (None if absent)."""
+    directory = job_dir(job_id)
+    npz_path = os.path.join(directory, "keyframes.npz")
+    if not os.path.isfile(npz_path):
+        return None
+    with np.load(npz_path, allow_pickle=False) as data:
+        if "bone_keyframe_offsets" in data.files:
+            offsets = np.asarray(data["bone_keyframe_offsets"], np.int64)
+            flat = np.asarray(data["bone_keyframe_flat"], np.int64)
+        else:  # legacy v1 file: expose the union only, no per-bone channels.
+            offsets = np.zeros(1, np.int64)
+            flat = (np.asarray(data["all_keyframes"], np.int64)
+                    if "all_keyframes" in data.files else np.zeros(0, np.int64))
+        root = np.asarray(data["root_keyframes"], np.int64) if "root_keyframes" in data.files else np.zeros(0, np.int64)
+        union = (np.asarray(data["all_keyframes"], np.int64)
+                 if "all_keyframes" in data.files else np.unique(flat))
+        fps = (float(np.asarray(data["fps"]).item())
+               if "fps" in data.files else None)
+    bone_keyframes = [flat[offsets[i]:offsets[i + 1]].astype(np.int64).tolist()
+                      for i in range(len(offsets) - 1)]
+    job = JOBS.get(job_id) or {}
+    frames = int(job.get("num_frames") or (int(union.max()) + 1 if len(union) else 0))
+    counts = np.diff(offsets).astype(np.int64).tolist()
+    compression, metrics, seconds, params = {}, {}, None, {}
+    json_path = os.path.join(directory, "keyframes.json")
+    if os.path.isfile(json_path):
+        try:
+            with open(json_path, encoding="utf-8") as stream:
+                saved = json.load(stream)
+            compression = saved.get("compression") or {}
+            metrics = saved.get("metrics") or {}
+            params = saved.get("params") or {}
+            seconds = saved.get("seconds")
+        except (OSError, ValueError):
+            pass
+    return {
+        "available": True,
+        "status": "ready",
+        "job_id": job_id,
+        "frames": frames,
+        "fps": fps or float(job.get("fps") or 30.0),
+        "total": int(sum(counts)),
+        "union_count": int(len(union)),
+        "root_count": int(len(root)),
+        "per_bone_counts": counts,
+        "bone_keyframes": bone_keyframes,
+        "keyframes": union.astype(np.int64).tolist(),
+        "root_keyframes": root.astype(np.int64).tolist(),
+        "compression": compression,
+        "metrics": metrics,
+        "params": params,
+        "seconds": seconds,
+    }
+
+
+def _run_keyframe_compute(job_id, params=None):
+    try:
+        directory = job_dir(job_id)
+        motion = os.path.join(directory, "motion.npz")
+        job = JOBS.get(job_id) or {}
+        from flowhmr.utils.runtime_keyframes import compute_and_save_keyframes
+
+        summary = compute_and_save_keyframes(
+            motion, directory, job=job,
+            correction_report=job.get("correction"),
+            fps=float(job.get("fps") or 30.0),
+            params=params,
+        )
+        with JOBS_LOCK:
+            current = JOBS.get(job_id)
+            if current is not None:
+                current.update(keyframes=summary, keyframes_error=None, has_keyframes=True)
+                _persist_job_locked(current)
+        with KEYFRAME_COMPUTE_LOCK:
+            KEYFRAME_COMPUTE[job_id] = {"status": "done", "finished": time.time()}
+        print(f"  [keyframes] {job_id}: {summary.get('counts', {}).get('all_keyframes', 0)} union frames",
+              flush=True)
+    except Exception as exc:  # keep the viewer usable when the optional analysis fails
+        traceback.print_exc()
+        print(f"  [keyframes] {job_id} failed: {exc}", flush=True)
+        with KEYFRAME_COMPUTE_LOCK:
+            KEYFRAME_COMPUTE[job_id] = {"status": "error", "error": str(exc)[:300],
+                                        "finished": time.time()}
+
+
+KEYFRAME_PARAM_SPECS = {
+    "lower_body_tol_deg": (0.01, 30.0, 1.2, float),
+    "contact_lower_tol_deg": (0.01, 30.0, 0.9, float),
+    "torso_tol_deg": (0.01, 30.0, 1.2, float),
+    "arm_tol_deg": (0.01, 30.0, 2.0, float),
+    "upper_body_tol_deg": (0.01, 30.0, 1.2, float),
+    "hand_tol_deg": (0.01, 45.0, 4.0, float),
+    "root_tol_m": (0.0, 0.2, 0.008, float),
+    "max_iters": (1, 500, 64, int),
+}
+
+
+def _keyframe_params_from_request():
+    raw = request.get_json(silent=True)
+    if not raw:
+        return None
+    if isinstance(raw, dict) and isinstance(raw.get("params"), dict):
+        raw = raw["params"]
+    if not isinstance(raw, dict):
+        raise ValueError("keyframe params must be a JSON object")
+    params = {}
+    for key, (low, high, default, number_type) in KEYFRAME_PARAM_SPECS.items():
+        value = raw.get(key, default)
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"{key} must be a number") from None
+        if not math.isfinite(number) or not low <= number <= high:
+            raise ValueError(f"{key} must be between {low:g} and {high:g}")
+        params[key] = number_type(number)
+    preserve = raw.get("preserve_snap", True)
+    if isinstance(preserve, str):
+        preserve = preserve.lower() not in {"0", "false", "off", "no"}
+    params["preserve_snap"] = bool(preserve)
+    return params
+
+
+def _same_keyframe_params(current, requested):
+    if not current or not requested:
+        return False
+    for key, value in requested.items():
+        if key == "preserve_snap":
+            if bool(current.get(key, True)) != value:
+                return False
+        else:
+            try:
+                if abs(float(current.get(key, 0.0)) - float(value)) > 1e-9:
+                    return False
+            except (TypeError, ValueError):
+                return False
+    return True
+
+
+@app.route("/api/jobs/<job_id>/reduced-keyframes", methods=["GET", "POST"])
+def api_reduced_keyframes(job_id):
+    """GET: current sparse-keyframe summary; POST: compute or recompute.
+
+    POST without params keeps the old idempotent behavior. POST with a different
+    parameter set recomputes once; concurrent requests still share one worker.
+    """
+    job = get_job(job_id)
+    requested = None
+    if request.method == "POST":
+        try:
+            requested = _keyframe_params_from_request()
+        except ValueError as exc:
+            return api_error("keyframe_params_invalid", str(exc), 400)
+    with KEYFRAME_COMPUTE_LOCK:
+        run = dict(KEYFRAME_COMPUTE.get(job_id) or {"status": "missing"})
+    if run.get("status") == "running":
+        return jsonify({"available": False, **run}), 202
+    if request.method == "GET":
+        payload = _keyframe_payload(job_id)
+        if payload is not None:
+            return jsonify(payload)
+        return jsonify({"available": False, **run})
+    motion = os.path.join(job_dir(job_id), "motion.npz")
+    payload = _keyframe_payload(job_id)
+    if payload is not None and requested is None:
+        return jsonify(payload)
+    if payload is not None and requested is not None and _same_keyframe_params(payload.get("params"), requested):
+        return jsonify(payload)
+    if job["status"] != "done" or not os.path.isfile(motion):
+        return api_error("keyframes_unavailable", "任务尚未完成，无法精简关键帧。", 409)
+    with KEYFRAME_COMPUTE_LOCK:
+        run = KEYFRAME_COMPUTE.get(job_id)
+        if run and run.get("status") == "running":
+            return jsonify({"available": False, **run}), 202
+        KEYFRAME_COMPUTE[job_id] = {"status": "running", "started": time.time(), "params": requested}
+    threading.Thread(target=_run_keyframe_compute, args=(job_id, requested), daemon=True,
+                     name=f"keyframes-{job_id}").start()
+    return jsonify({"available": False, "status": "running"}), 202
 
 
 @app.route("/api/jobs/<job_id>/<kind>")
