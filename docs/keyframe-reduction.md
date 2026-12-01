@@ -7,10 +7,18 @@ the original `motion.npz` is never modified.
 ## Algorithm
 
 The reducer in `flowhmr/utils/keyframe_reducer.py` works per joint on SMPL-H
-local rotations (quaternion geodesic error, Hermite/Bessel interpolation on S^3)
-and synchronises the lower-body/root chain so contact locking does not reintroduce
-foot jitter. Contact starts/ends, seams, snap/hold frames and the first/last frame
-are hard anchors.
+local rotations (quaternion geodesic error) and synchronises the lower-body/root
+chain so contact locking does not reintroduce foot jitter. Contact starts/ends,
+seams, snap/hold frames and the first/last frame are hard anchors.
+
+The preview reconstruction and the frame-selection error model use the same
+interpolation as the sparse FBX export: static `sxyz` XYZ Euler curves with
+linear interpolation, plus linear root translation. `interpolation="hermite"`
+keeps the old S^3 Bessel/Catmull-Rom preview for A/B comparison. Selecting
+keyframes with Hermite and then previewing with FBX-linear is not equivalent;
+on the 5773-frame test clip that preview-only switch raised the hand max error
+from 3.07° to 9.91° and the body max from 6.26° to 16.87°. The default therefore
+uses FBX-linear for both selection and preview.
 
 Compression is reported per bone, not by the union of all bones:
 
@@ -70,3 +78,21 @@ canvas with one lane per bone; keyframes are drawn as diamonds. X/Y viewport bar
 zoom/pan the time window and visible bone rows, and the playhead stays synced with
 the local window. Timeline shortcuts: Space plays, wheel zooms time, Shift+wheel
 zooms channels, middle-drag pans the channel viewport.
+
+The motion export dialog uses reduced data whenever it is available; there is no
+separate export checkbox:
+
+- Source `keyframes.npz` drives FlowHMR, generic Mixamo/Maya/MetaHuman template,
+  generic VMD and VRMA exports. Scene exports read the corresponding person's
+  source keyframes and remap held/invalid frames.
+- A retargeted character can be reduced again from the same dialog. Its sampled
+  final pose, including root TRS, drives current-character FBX, Mixamo/MetaHuman,
+  PMX VMD and VRM GLB exports. The target cache is session-local and is cleared
+  when the character or retarget parameters change.
+- If the relevant source/target reduction has not been run, that export keeps
+  the complete dense animation. The raw NPZ remains dense for later retargeting
+  and re-reduction.
+
+The target reducer uses shared root/lower-body keys, contact and snap anchors,
+and world-space foot-error validation. Static channels are omitted from the
+channel inspector, and groups are ordered arms, fingers, torso, then legs.

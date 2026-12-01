@@ -1089,4 +1089,13 @@ export default Object.freeze({
   "view.controls_source": "拖入影片或點擊選擇素材",
   "view.controls_properties": "點擊或拖動參數調整",
   "view.controls_outliner": "點擊任務切換",
+  "export.sparse_keyframes": "匯出精簡關鍵幀",
+  "export.sparse_keyframes_hint": "此任務已精簡關鍵幀；匯出時會自動只寫入精簡後的關鍵幀。",
+  "keyframes.target_button": "精簡重定向動作",
+  "keyframes.target_computing": "正在精簡重定向動作…",
+  "keyframes.target_recompute": "重新精簡重定向",
+  "keyframes.target_failed": "重定向精簡失敗",
+  "keyframes.target_rotation": "旋轉容差 (°)",
+  "keyframes.target_position": "位移容差 (m)",
+  "keyframes.target_hint": "目標角色容差：旋轉按角度、位移按公尺計算；容差越小，關鍵幀越多。",
 });

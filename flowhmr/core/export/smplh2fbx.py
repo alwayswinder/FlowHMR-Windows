@@ -43,6 +43,13 @@ FBX_JOINT_NAMES = (
 HEAD_JOINT = FBX_JOINT_NAMES.index("Head")
 
 
+def _sparse_frames(frames, frame_count):
+    """Normalize sparse keyframes, always keeping the first and last frame."""
+    values = np.unique(np.asarray(frames if frames is not None else [], dtype=np.int64))
+    values = values[(values >= 0) & (values < frame_count)]
+    return np.union1d(np.array([0, frame_count - 1], dtype=np.int64), values)
+
+
 def _align_direction(source, target):
     source = source / np.linalg.norm(source)
     x, y, z = np.cross(source, target)
@@ -215,7 +222,8 @@ class SMPLH2FBX:
         self.mgr.Destroy()
 
     def convert_npz_to_fbx(self, npz_data, outname: str, fps: int = 30, export_mesh: bool = True,
-                           variant_path=None, *, first_pose="none", profile="flowhmr", template_path=None) -> bool:
+                           variant_path=None, *, first_pose="none", profile="flowhmr", template_path=None,
+                           sparse_keyframes=None) -> bool:
         if isinstance(npz_data, (str, os.PathLike)):
             with np.load(npz_data, allow_pickle=False) as data:
                 npz_data = {k: data[k] for k in ("poses", "trans", "betas", "mocap_framerate") if k in data}
@@ -223,10 +231,10 @@ class SMPLH2FBX:
         fps = int(npz_data.get("mocap_framerate", fps))
         end = np.asarray(npz_data["poses"]).size // (52 * 3) - 1
         return self._write_motions([(None, 0, npz_data)], outname, fps, end, export_mesh, variant_path, first_pose,
-                                   profile, template_path)
+                                   profile, template_path, sparse_keyframes)
 
     def convert_scene_to_fbx(self, npz_path, people, outname, *, export_mesh=True, variant_path=None,
-                             first_pose="none", profile="flowhmr", template_path=None) -> bool:
+                             first_pose="none", profile="flowhmr", template_path=None, sparse_keyframes=None) -> bool:
         """Build one FBX scene with a shared timeline for all people."""
         with np.load(npz_path, allow_pickle=False) as data:
             motions = []
@@ -239,7 +247,7 @@ class SMPLH2FBX:
                 motions.append((number, first, motion))
             return self._write_motions(motions, outname, int(data["mocap_framerate"]),
                                        max(person["end"] for person in people), export_mesh, variant_path, first_pose,
-                                       profile, template_path)
+                                       profile, template_path, sparse_keyframes)
 
     def _motion_geometry(self, npz_data):
         poses = np.asarray(npz_data["poses"], dtype=np.float32).reshape(-1, 52, 3)
@@ -258,8 +266,17 @@ class SMPLH2FBX:
         return poses, trans, offsets, mesh, parents, joints
 
     def _add_motion(self, scene, layer, npz_data, number, start, frame_dur, end, export_mesh, variant_path, first_pose,
-                    profile):
+                    profile, sparse_keyframes=None):
         poses, trans, offsets, mesh, parents, joints = self._motion_geometry(npz_data)
+        sparse = sparse_keyframes is not None
+        bone_frames = root_frames = None
+        if sparse:
+            bone_frames = sparse_keyframes.get("bone_keyframes")
+            root_frames = sparse_keyframes.get("root_keyframes")
+            if bone_frames is None or len(bone_frames) != 52:
+                raise ValueError("Sparse export requires one keyframe list per SMPL-H bone")
+            bone_frames = [_sparse_frames(frames, len(poses)) for frames in bone_frames]
+            root_frames = _sparse_frames(root_frames, len(poses))
         head_surface = mesh[self.smpl_data["weights"][:, HEAD_JOINT] > .5]
         basis, tips = _display_frames(joints, parents, head_top_y=head_surface[:, 1].max())
         floor_offset = np.array([0., -mesh[:, 1].min(), 0.])
@@ -312,10 +329,11 @@ class SMPLH2FBX:
             store_bind_pose(scene, skel_nodes)
 
         animate_translation(layer, skel_nodes[0], trans + offsets[0], frame_dur, start_frame=start,
-                            preroll=reference_translation)
+                            preroll=reference_translation, frames=root_frames)
         for i, node in enumerate(skel_nodes):
             animate_rotation_from_rotmats(layer, node, rotations[:, i], frame_dur, start_frame=start,
-                                          preroll=reference_rotations[i] if reference else None)
+                                          preroll=reference_rotations[i] if reference else None,
+                                          frames=bone_frames[i] if sparse else None)
         from flowhmr.multishot.timeline import display_keys, validity
         visible = validity(npz_data.get("valid_frames"), len(poses))
         if parent_node is not None and (start > 0 or start + len(poses) - 1 < end or not visible.all()):
@@ -343,11 +361,26 @@ class SMPLH2FBX:
                 step_keys(parent_node.LclScaling.GetCurve(layer, axis, True),
                           [(frame, 1. if shown else 1e-5) for frame, shown in sorted(keys.items())])
 
-    def _write_motions(self, motions, outname, fps, end, export_mesh, variant_path, first_pose, profile, template_path):
+    def _write_motions(self, motions, outname, fps, end, export_mesh, variant_path, first_pose, profile, template_path,
+                       sparse_keyframes=None):
         if not motions or fps <= 0 or end < 0:
             raise ValueError("Invalid FBX timeline")
         if first_pose not in ("none", "t", "a"):
             raise ValueError("Invalid FBX reference pose")
+        def motion_sparse(number):
+            if sparse_keyframes is None:
+                return None
+            if "bone_keyframes" in sparse_keyframes:
+                if number is not None:
+                    raise ValueError("One sparse keyframe table cannot drive a scene")
+                return sparse_keyframes
+            if number not in sparse_keyframes:
+                raise ValueError(f"Missing sparse keyframes for person {number}")
+            return sparse_keyframes[number]
+
+        if sparse_keyframes is not None:
+            for number, _, _ in motions:
+                motion_sparse(number)
         if profile not in ("flowhmr", "mixamo", "mixamo_iclone", "metahuman", "maya_adv"):
             raise ValueError("Unknown FBX skeleton profile")
         if profile in ("metahuman", "mixamo_iclone") or (profile == "mixamo" and template_path is not None):
@@ -361,7 +394,8 @@ class SMPLH2FBX:
             options = {"source_names": FBX_JOINT_NAMES} if profile != "metahuman" else {}
             write(
                 template_path, outname, angle_axis_to_rotation_matrix(torch.from_numpy(poses)).numpy(), trans,
-                joints, parents, floor_offset=-float(mesh[:, 1].min()), fps=fps, start=start, **options,
+                joints, parents, floor_offset=-float(mesh[:, 1].min()), fps=fps, start=start,
+                sparse_keyframes=motion_sparse(motions[0][0]), **options,
             )
             return True
         if template_path is not None:
@@ -390,7 +424,7 @@ class SMPLH2FBX:
             stack.AddMember(layer)
             for number, start, motion in motions:
                 self._add_motion(scene, layer, motion, number, start, 1.0 / fps, end, export_mesh, variant_path, first_pose,
-                                 profile)
+                                 profile, motion_sparse(number))
             export_scene_atomic(self.mgr, scene, os.fspath(outname), embed_textures=export_mesh)
         finally:
             scene.Destroy()

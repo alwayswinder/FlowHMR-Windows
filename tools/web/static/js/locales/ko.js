@@ -1089,4 +1089,13 @@ export default Object.freeze({
   "view.controls_source": "동영상을 끌어오거나 클릭하여 선택",
   "view.controls_properties": "매개변수를 클릭하거나 드래그하여 조정",
   "view.controls_outliner": "작업을 클릭하여 전환",
+  "export.sparse_keyframes": "감소된 키프레임 내보내기",
+  "export.sparse_keyframes_hint": "이 작업은 키프레임이 감소되어 있습니다. 내보내기 시 감소된 키프레임만 사용합니다.",
+  "keyframes.target_button": "리타기팅 감소",
+  "keyframes.target_computing": "리타기팅 감소 중…",
+  "keyframes.target_recompute": "리타기팅 다시 감소",
+  "keyframes.target_failed": "리타기팅 감소 실패",
+  "keyframes.target_rotation": "회전 허용 오차 (°)",
+  "keyframes.target_position": "위치 허용 오차 (m)",
+  "keyframes.target_hint": "대상 허용 오차: 회전은 도, 위치는 미터입니다. 작을수록 키가 많아집니다.",
 });

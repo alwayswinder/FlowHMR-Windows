@@ -92,10 +92,12 @@ def compute_and_save_keyframes(motion_path, out_root, *, job=None, correction_re
         fps=fps, foot_contacts=contacts,
         contact_segments=_contact_ranges(correction_report),
         seams=_seam_frames(job), hand_infer_mask=hand_infer_mask,
+        interpolation="fbx",
     )
     if params:
         kwargs.update(params)
     result = reduce_keyframes(poses, trans, **kwargs)
+    interpolation = str(kwargs.get("interpolation", "fbx"))
 
     bone_keyframes = list(result["bone_keyframes"])
     root_kf = np.asarray(result["root_keyframes"], np.int64)
@@ -111,7 +113,7 @@ def compute_and_save_keyframes(motion_path, out_root, *, job=None, correction_re
     clamp_indices = np.asarray(result.get("clamp_indices", np.empty(0, np.int64)), np.int64)
     poses_rec, trans_rec = reconstruct_from_per_bone_keyframes(
         n_frames, poses.astype(np.float64), trans.astype(np.float64), bone_keyframes, root_kf,
-        clamp_indices=set(int(x) for x in clamp_indices))
+        clamp_indices=set(int(x) for x in clamp_indices), interpolation=interpolation)
     reconstruct_seconds = round(time.monotonic() - t_rec, 3)
 
     npz_path = out_root / "keyframes.npz"
@@ -157,17 +159,21 @@ def compute_and_save_keyframes(motion_path, out_root, *, job=None, correction_re
             "note": "mean kept-frame fraction per bone; use these instead of all_keyframes/frames",
         },
         "reconstruction": {
-            "method": "reconstruct_from_per_bone_keyframes (non-uniform Bessel/Catmull-Rom Hermite on S^3 + root Hermite, clamp at snap anchors)",
+            "method": ("reconstruct_from_per_bone_keyframes (FBX-compatible sxyz Euler curves with linear interpolation + linear root)"
+                       if interpolation == "fbx" else
+                       "reconstruct_from_per_bone_keyframes (non-uniform Bessel/Catmull-Rom Hermite on S^3 + root Hermite, clamp at snap anchors)"),
+            "interpolation": interpolation,
             "saved": str(npz_path),
             "seconds": reconstruct_seconds,
         },
         "params": {
+            "interpolation": interpolation,
             "lower_body_tol_deg": float(kwargs.get("lower_body_tol_deg", 1.2)),
             "contact_lower_tol_deg": float(kwargs.get("contact_lower_tol_deg", 0.9)),
             "torso_tol_deg": float(kwargs.get("torso_tol_deg", kwargs.get("upper_body_tol_deg", 1.2))),
-            "arm_tol_deg": float(kwargs.get("arm_tol_deg", kwargs.get("upper_body_tol_deg", 1.2))),
+            "arm_tol_deg": float(kwargs.get("arm_tol_deg", kwargs.get("upper_body_tol_deg", 2.0))),
             "upper_body_tol_deg": float(kwargs.get("upper_body_tol_deg", 1.2)),
-            "hand_tol_deg": float(kwargs.get("hand_tol_deg", 2.5)),
+            "hand_tol_deg": float(kwargs.get("hand_tol_deg", 4.0)),
             "root_tol_m": float(kwargs.get("root_tol_m", 0.008)),
             "preserve_snap": bool(kwargs.get("preserve_snap", True)),
             "max_iters": int(kwargs.get("max_iters", 64)),

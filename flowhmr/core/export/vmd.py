@@ -133,20 +133,47 @@ def _quaternions(matrices):
     return values
 
 
-def _write(stream, poses, locations, start, scene_end, visible):
+def _write(stream, poses, locations, start, scene_end, visible, sparse_keyframes=None):
     tracks = _rotation_tracks(poses)
-    count = len(poses) * len(tracks)
+    root_frames = sparse_keyframes.get("root_keyframes") if sparse_keyframes else None
+    bone_frames = sparse_keyframes.get("bone_keyframes") if sparse_keyframes else None
+
+    def frame_list(track_index):
+        if sparse_keyframes is None:
+            return range(len(poses))
+        if track_index in (0, 1):
+            return root_frames
+        if track_index == 2:
+            return bone_frames[3]
+        if track_index == 3:
+            return sorted(set(bone_frames[6]).union(bone_frames[9]))
+        if track_index == 4:
+            return bone_frames[12]
+        if track_index == 5:
+            return bone_frames[15]
+        offset = track_index - 6
+        side, local = divmod(offset, 24)
+        if local < 5:
+            joint = (1, 4, 7, 10, 10)[local] + side
+        elif local < 9:
+            joint = (13, 16, 18, 20)[local - 5] + side
+        else:
+            joint = 22 + side * 15 + local - 9
+        return bone_frames[joint]
+
+    count = sum(len(frame_list(i)) for i in range(len(tracks)))
     if count > _UINT32_MAX:
         raise ValueError("Too many VMD keys")
     stream.write(_VMD_HEADER.pack(b"Vocaloid Motion Data 0002", b"FlowHMR", count))
-    for name, rotations in tracks:
+    for track_index, (name, rotations) in enumerate(tracks):
         key_name = name.encode("shift_jis")
         if len(key_name) > 15:
             raise ValueError(f"VMD bone name exceeds 15 bytes: {name}")
         is_center = name == "センター"
-        for i, quaternion in enumerate(_quaternions(rotations)):
+        quaternions = _quaternions(rotations)
+        for i in frame_list(track_index):
             location = locations[i] if is_center else (0., 0., 0.)
-            stream.write(_VMD_BONE_KEY.pack(key_name, start + i, *location, *quaternion, _LINEAR))
+            stream.write(_VMD_BONE_KEY.pack(key_name, start + i, *location, *quaternions[i], _LINEAR))
 
     # Empty morph, camera, light and self-shadow tracks, followed by model
     # display/IK keys. The captured legs are FK and must not be pulled toward
@@ -162,7 +189,7 @@ def _write(stream, poses, locations, start, scene_end, visible):
             stream.write(_VMD_IK_KEY.pack(name, False))
 
 
-def export_vmd(npz_data, outname, *, start_frame=0, scene_end=None, reference_path=None):
+def export_vmd(npz_data, outname, *, start_frame=0, scene_end=None, reference_path=None, sparse_keyframes=None):
     """Write one VMD. For a scene, pass one person's already aligned motion.
 
     `npz_data` is a path or a mapping with `poses`, `trans` and optional
@@ -185,6 +212,21 @@ def export_vmd(npz_data, outname, *, start_frame=0, scene_end=None, reference_pa
     if not visible.all():
         held = held_indices(visible)
         poses, trans = poses[held], trans[held]
+        if sparse_keyframes is not None:
+            remap = {int(old): new for new, old in enumerate(held)}
+
+            def remap_frames(frames):
+                selected = sorted({remap[int(frame)] for frame in frames if int(frame) in remap})
+                if not selected or selected[0] != 0:
+                    selected.insert(0, 0)
+                if selected[-1] != len(held) - 1:
+                    selected.append(len(held) - 1)
+                return selected
+
+            sparse_keyframes = {
+                "bone_keyframes": [remap_frames(frames) for frames in sparse_keyframes["bone_keyframes"]],
+                "root_keyframes": remap_frames(sparse_keyframes["root_keyframes"]),
+            }
     locations = trans * _POSITION_MIRROR
     locations[:, 1] += _source_floor(motion, reference_path)
     locations /= _METRES_PER_UNIT
@@ -198,7 +240,7 @@ def export_vmd(npz_data, outname, *, start_frame=0, scene_end=None, reference_pa
         with NamedTemporaryFile(mode="wb", prefix=".vmd-", suffix=".part", dir=destination.parent,
                                 delete=False) as stream:
             temporary = Path(stream.name)
-            _write(stream, poses, locations, start, scene_end, visible)
+            _write(stream, poses, locations, start, scene_end, visible, sparse_keyframes)
         os.replace(temporary, destination)
     finally:
         if temporary is not None:

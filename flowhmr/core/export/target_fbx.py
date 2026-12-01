@@ -64,7 +64,7 @@ def _skin_joint_ids(nodes):
     return joint_ids
 
 
-def _write_trs(layer, node, samples, duration, start):
+def _write_trs(layer, node, samples, duration, start, frames=None):
     local = node.EvaluateLocalTransform()
     rest_q = local.GetQ()
     rest = Rotation.from_quat([rest_q[i] for i in range(4)]).as_matrix()
@@ -85,15 +85,17 @@ def _write_trs(layer, node, samples, duration, start):
         if not np.allclose(_xyz(local.GetT()) - _xyz(node.LclTranslation.Get()), static, atol=1e-5):
             raise ValueError(f"Unsupported FBX pivot on {node.GetName()}")
     if not np.allclose(rotations, rest, atol=1e-6, rtol=0):
-        animate_rotation_from_rotmats(layer, node, authored, duration, axes=axes, start_frame=start)
+        animate_rotation_from_rotmats(layer, node, authored, duration, axes=axes, start_frame=start,
+                                      frames=frames)
     if not np.allclose(position, _xyz(node.LclTranslation.Get()), atol=1e-6, rtol=0):
-        animate_translation(layer, node, position, duration, start_frame=start)
+        animate_translation(layer, node, position, duration, start_frame=start, frames=frames)
     if not np.allclose(scale, _xyz(node.LclScaling.Get()), atol=1e-6, rtol=0):
         for axis in "XYZ":
-            animate_single_channel(layer, node.LclScaling, axis, scale, duration, start)
+            animate_single_channel(layer, node.LclScaling, axis, scale, duration, start, frames=frames)
 
 
-def write_target_fbx(source, output, paths, values, fps, start, profile, *, with_skin=False):
+def write_target_fbx(source, output, paths, values, fps, start, profile, *, with_skin=False,
+                     keyframe_frames=None):
     mgr = create_manager()
     try:
         scene = _import_template(mgr, source, with_skin=with_skin)
@@ -126,8 +128,9 @@ def write_target_fbx(source, output, paths, values, fps, start, profile, *, with
         layer = fbx.FbxAnimLayer.Create(scene, "BaseLayer")
         stack.AddMember(layer)
         scene.SetCurrentAnimationStack(stack)
-        for node, samples in zip(nodes.values(), values):
-            _write_trs(layer, node, samples, 1. / fps, start)
+        for index, (node, samples) in enumerate(zip(nodes.values(), values)):
+            frames = keyframe_frames[index] if keyframe_frames is not None else None
+            _write_trs(layer, node, samples, 1. / fps, start, frames=frames)
         export_scene_atomic(mgr, scene, str(output), embed_textures=with_skin,
                             file_version="FBX201400" if profile == "mixamo" else None)
     finally:

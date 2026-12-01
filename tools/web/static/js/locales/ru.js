@@ -1089,4 +1089,13 @@ export default Object.freeze({
   "view.controls_source": "Перетащите видео или нажмите для выбора",
   "view.controls_properties": "Нажмите или перетащите параметр",
   "view.controls_outliner": "Нажмите задачу для переключения",
+  "export.sparse_keyframes": "Экспорт сокращённых ключевых кадров",
+  "export.sparse_keyframes_hint": "В этой задаче уже сокращены ключевые кадры; при экспорте будут использованы только разреженные ключи.",
+  "keyframes.target_button": "Сократить ретаргет",
+  "keyframes.target_computing": "Сокращение ретаргета…",
+  "keyframes.target_recompute": "Сократить ретаргет заново",
+  "keyframes.target_failed": "Не удалось сократить ретаргет",
+  "keyframes.target_rotation": "Допуск поворота (°)",
+  "keyframes.target_position": "Допуск позиции (м)",
+  "keyframes.target_hint": "Допуски цели: поворот в градусах, позиция в метрах; меньше — больше ключей.",
 });

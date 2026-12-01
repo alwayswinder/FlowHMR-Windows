@@ -1090,5 +1090,14 @@ export default Object.freeze({
   "camera.gravity_legacy_fallback": "此历史结果使用人物与地面估计部分镜头。补装 GeoCalib 后可重算。",
   "camera.gravity_unverified": "此结果缺少图像重力验证记录，无法确认地面倾角的可靠性。",
   "server.geocalib_runtime_missing": "图像重力组件缺失，请修复或更新应用安装；原片机位将降级。",
-  "server.geocalib_unsupported_device": "当前设备不支持图像重力估计；原片机位将降级。"
+  "server.geocalib_unsupported_device": "当前设备不支持图像重力估计；原片机位将降级。",
+  "export.sparse_keyframes": "导出精简关键帧",
+  "export.sparse_keyframes_hint": "此任务已精简关键帧；导出时会自动只写入精简后的关键帧。",
+  "keyframes.target_button": "精简重定向动作",
+  "keyframes.target_computing": "正在精简重定向动作…",
+  "keyframes.target_recompute": "重新精简重定向",
+  "keyframes.target_failed": "重定向精简失败",
+  "keyframes.target_rotation": "旋转容差 (°)",
+  "keyframes.target_position": "位移容差 (m)",
+  "keyframes.target_hint": "目标角色容差：旋转按角度、位移按米计算；容差越小，关键帧越多。",
 });

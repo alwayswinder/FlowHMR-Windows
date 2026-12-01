@@ -1089,4 +1089,13 @@ export default Object.freeze({
   "view.controls_source": "動画をドロップ、またはクリックして選択",
   "view.controls_properties": "パラメータをクリック/ドラッグして調整",
   "view.controls_outliner": "タスクをクリックして切り替え",
+  "export.sparse_keyframes": "削減キーフレームを書き出す",
+  "export.sparse_keyframes_hint": "このタスクはキーフレーム削減済みです。書き出し時は削減後のキーフレームだけを使用します。",
+  "keyframes.target_button": "リターゲットを削減",
+  "keyframes.target_computing": "リターゲットを削減中…",
+  "keyframes.target_recompute": "リターゲットを再削減",
+  "keyframes.target_failed": "リターゲット削減に失敗しました",
+  "keyframes.target_rotation": "回転許容差 (°)",
+  "keyframes.target_position": "位置許容差 (m)",
+  "keyframes.target_hint": "ターゲットの許容差：回転は度、位置はメートル。小さいほどキーが増えます。",
 });

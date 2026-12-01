@@ -177,18 +177,20 @@ export const getMotionDownload = (url, signal) => request(url, { signal }).then(
 
 export const videoUrl = (id, converted, annotated = false) => `/api/jobs/${id}/video?source=${annotated ? "annotated" : converted ? "preview" : "original"}`;
 export const npzUrl = (id) => `/api/jobs/${id}/npz`;
-export const fbxUrl = (id, withSkin, body = "neutral", people = [], firstPose = "none", profile = "flowhmr") => {
+export const fbxUrl = (id, withSkin, body = "neutral", people = [], firstPose = "none", profile = "flowhmr", sparse = false) => {
   const query = new URLSearchParams({ mesh: withSkin ? "1" : "0", body, first_pose: firstPose });
   if (profile !== "flowhmr") query.set("profile", profile);
+  if (sparse) query.set("keyframes", "1");
   for (const person of people) query.append("person", String(person));
   return `/api/jobs/${id}/fbx?${query}`;
 };
-export const motionUrl = (id, format, people = []) => {
+export const motionUrl = (id, format, people = [], sparse = false) => {
   const query = new URLSearchParams();
+  if (sparse) query.set("keyframes", "1");
   for (const person of people) query.append("person", String(person));
-  return `/api/jobs/${id}/${format}${people.length ? `?${query}` : ""}`;
+  return `/api/jobs/${id}/${format}${query.size ? `?${query}` : ""}`;
 };
-export async function exportTargetFbx(id, people, profile, actor, { paths, samples }, withSkin, signal) {
+export async function exportTargetFbx(id, people, profile, actor, { paths, samples, keyframeFrames }, withSkin, signal) {
   const body = new FormData();
   if (actor.libraryId) body.append("character", actor.libraryId);
   else {
@@ -197,6 +199,7 @@ export async function exportTargetFbx(id, people, profile, actor, { paths, sampl
   }
   body.append("tracks", new Blob([JSON.stringify(paths)], { type:"application/json" }));
   body.append("samples", new Blob([samples], { type:"application/octet-stream" }));
+  if (keyframeFrames) body.append("keyframe_frames", JSON.stringify(keyframeFrames));
   const query = new URLSearchParams({ profile, mesh:withSkin ? "1" : "0" });
   for (const person of people) query.append("person", String(person));
   const response = await request(`/api/jobs/${id}/target-fbx?${query}`, { method: "POST", body, signal });

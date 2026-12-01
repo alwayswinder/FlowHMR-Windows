@@ -15,6 +15,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 from scipy.interpolate import CubicHermiteSpline
+from scipy.spatial.transform import Rotation
 
 # SMPL-H 52 关节分区索引
 LEG_SYNC_INDICES = np.array([0, 1, 2, 4, 5, 7, 8], dtype=np.int64)
@@ -137,6 +138,54 @@ def hermite_interp_quat(
     q_hat = hermite_bessel_interp(kf, q_kf, T, clamp_indices=clamp_indices)
     norm = np.linalg.norm(q_hat, axis=-1, keepdims=True)
     return q_hat / np.maximum(norm, 1e-12)
+
+
+def _nearest_euler(euler: np.ndarray, previous: np.ndarray) -> np.ndarray:
+    """Match the FBX exporter's equivalent-XYZ branch choice."""
+    x, y, z = euler
+    choices = np.array([(x, y, z), (x + 180.0, 180.0 - y, z + 180.0)])
+    delta = (choices - previous + 180.0) % 360.0 - 180.0
+    return previous + delta[np.argmin((delta * delta).sum(axis=1))]
+
+
+def euler_linear_interp_quat(quats_dense: np.ndarray, kf: np.ndarray, T: int, eulers: Optional[np.ndarray] = None) -> np.ndarray:
+    """Reconstruct the FBX preview: XYZ Euler curves with linear interpolation.
+
+    The exporter converts local rotations to the same ``sxyz`` Euler convention
+    and lets FBX/Blender interpolate each channel linearly.  This is deliberately
+    not the S^3 Hermite curve used by the default reducer preview.
+    """
+    if eulers is None:
+        eulers = euler_sequence(quats_dense)
+    kf = np.unique(np.asarray(kf, np.int64))
+    t_all = np.arange(T, dtype=np.float64)
+    interpolation = np.column_stack([
+        np.interp(t_all, kf.astype(np.float64), eulers[kf, component])
+        for component in range(3)
+    ])
+    return Rotation.from_euler("xyz", interpolation, degrees=True).as_quat()[:, [3, 0, 1, 2]]
+
+
+def euler_sequence(quats_dense: np.ndarray) -> np.ndarray:
+    """FBX-compatible XYZ Euler sequence with equivalent-branch continuity."""
+    # transforms3d's static sxyz convention equals scipy's lowercase xyz.
+    eulers = Rotation.from_quat(np.asarray(quats_dense)[:, [1, 2, 3, 0]]).as_euler(
+        "xyz", degrees=True)
+    for t in range(1, len(eulers)):
+        eulers[t] = _nearest_euler(eulers[t], eulers[t - 1])
+    return eulers
+
+
+def euler_linear_interp_root(kf: np.ndarray, values: np.ndarray, T: int) -> np.ndarray:
+    """Linear root-translation interpolation matching a sparse FBX export."""
+    kf = np.unique(np.asarray(kf, np.int64))
+    if len(kf) <= 1:
+        return np.repeat(np.asarray(values, dtype=np.float64)[:1], T, axis=0)
+    t_all = np.arange(T, dtype=np.float64)
+    return np.column_stack([
+        np.interp(t_all, kf.astype(np.float64), np.asarray(values, dtype=np.float64)[kf, component])
+        for component in range(3)
+    ])
 
 
 # ---------------------------------------------------------------------------
@@ -271,6 +320,8 @@ def reduce_leg_chain_synced(
     hard_anchors: Iterable[int],
     clamp_indices: Set[int],
     max_iters: int = 64,
+    interpolation: str = "hermite",
+    euler_sequences: Optional[Sequence[np.ndarray]] = None,
 ) -> np.ndarray:
     """
     下肢运动链 [0, 1, 2, 4, 5, 7, 8] + 根平移 trans 同链同步减帧：
@@ -289,13 +340,20 @@ def reduce_leg_chain_synced(
     for _ in range(max_iters):
         max_ratio_frame = np.zeros(T, dtype=np.float64)
         for k in range(L_cnt):
-            q_hat = hermite_interp_quat(kf, quats_leg[kf, k], T, clamp_indices=clamp_indices)
+            if interpolation == "fbx":
+                eulers = euler_sequences[k] if euler_sequences is not None else None
+                q_hat = euler_linear_interp_quat(quats_leg[:, k], kf, T, eulers=eulers)
+            else:
+                q_hat = hermite_interp_quat(kf, quats_leg[kf, k], T, clamp_indices=clamp_indices)
             err_deg = quat_geodesic_angle_deg(quats_leg[:, k], q_hat)
             r = err_deg / np.maximum(leg_tol_deg[:, k], 1e-4)
             max_ratio_frame = np.maximum(max_ratio_frame, r)
 
         if root_tol_m > 0.0:
-            tr_hat = hermite_bessel_interp(kf, trans[kf], T, clamp_indices=clamp_indices)
+            if interpolation == "fbx":
+                tr_hat = euler_linear_interp_root(kf, trans, T)
+            else:
+                tr_hat = hermite_bessel_interp(kf, trans[kf], T, clamp_indices=clamp_indices)
             r_tr = np.linalg.norm(trans - tr_hat, axis=-1) / root_tol_m
             max_ratio_frame = np.maximum(max_ratio_frame, r_tr)
 
@@ -326,6 +384,8 @@ def reduce_single_bone_hermite(
     clamp_indices: Set[int],
     prefer_mask: Optional[np.ndarray] = None,
     max_iters: int = 64,
+    interpolation: str = "hermite",
+    eulers: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """单根骨骼独立减帧（用于脚趾、躯干上肢及左右手）。"""
     T = q_bone.shape[0]
@@ -339,7 +399,10 @@ def reduce_single_bone_hermite(
     kf = np.array(sorted(kf_set), dtype=np.int64)
 
     for _ in range(max_iters):
-        q_hat = hermite_interp_quat(kf, q_bone[kf], T, clamp_indices=clamp_indices)
+        if interpolation == "fbx":
+            q_hat = euler_linear_interp_quat(q_bone, kf, T, eulers=eulers)
+        else:
+            q_hat = hermite_interp_quat(kf, q_bone[kf], T, clamp_indices=clamp_indices)
         err_deg = quat_geodesic_angle_deg(q_bone, q_hat)
         ratio = err_deg / np.maximum(tol_per_frame_deg, 1e-4)
 
@@ -383,19 +446,33 @@ def reconstruct_from_per_bone_keyframes(
     bone_keyframes: Sequence[np.ndarray],
     root_keyframes: np.ndarray,
     clamp_indices: Optional[Set[int]] = None,
+    interpolation: str = "fbx",
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """按逐骨骼/同步链关键帧重建完整 (T, 52, 3) 局部轴角与 (T, 3) 根平移。"""
+    """按逐骨骼/同步链关键帧重建完整 (T, 52, 3) 局部轴角与 (T, 3) 根平移。
+
+    ``interpolation="fbx"`` matches the exported sparse FBX curves: XYZ Euler
+    with linear interpolation. ``interpolation="hermite"`` keeps the old
+    S^3 Bessel/Catmull-Rom reconstruction for A/B comparison.
+    """
+    if interpolation not in ("fbx", "hermite"):
+        raise ValueError(f"Unknown reconstruction interpolation: {interpolation}")
     quats_all = enforce_quat_continuity(axis_angle_to_quat(poses_dense))
     quats_rec = np.empty((T, 52, 4), dtype=np.float64)
 
     for j in range(52):
         kf_j = np.unique(bone_keyframes[j])
-        quats_rec[:, j, :] = hermite_interp_quat(kf_j, quats_all[kf_j, j, :], T, clamp_indices=clamp_indices)
+        if interpolation == "fbx":
+            quats_rec[:, j, :] = euler_linear_interp_quat(quats_all[:, j, :], kf_j, T)
+        else:
+            quats_rec[:, j, :] = hermite_interp_quat(kf_j, quats_all[kf_j, j, :], T,
+                                                     clamp_indices=clamp_indices)
 
     poses_rec = quat_to_axis_angle(quats_rec)
 
     rk = np.unique(root_keyframes)
-    if len(rk) >= 2:
+    if interpolation == "fbx":
+        trans_rec = euler_linear_interp_root(rk, trans_dense, T)
+    elif len(rk) >= 2:
         trans_rec = hermite_bessel_interp(rk, trans_dense[rk], T, clamp_indices=clamp_indices)
     else:
         trans_rec = np.repeat(trans_dense[:1], T, axis=0)
@@ -421,6 +498,7 @@ def reduce_keyframes(
     root_tol_m: float = 0.008,
     preserve_snap: bool = True,
     max_iters: int = 64,
+    interpolation: str = "fbx",
 ) -> Dict[str, object]:
     """
     核心减帧入口：
@@ -451,6 +529,8 @@ def reduce_keyframes(
         }
 
     quats = enforce_quat_continuity(axis_angle_to_quat(poses_np))
+    euler_cache = ([euler_sequence(quats[:, j, :]) for j in range(52)]
+                   if interpolation == "fbx" else None)
     torso_tol = upper_body_tol_deg if torso_tol_deg is None else float(torso_tol_deg)
     arm_tol = upper_body_tol_deg if arm_tol_deg is None else float(arm_tol_deg)
 
@@ -489,6 +569,9 @@ def reduce_keyframes(
         hard_anchors=leg_hard,
         clamp_indices=leg_clamp,
         max_iters=max_iters,
+        interpolation=interpolation,
+        euler_sequences=([euler_cache[int(j)] for j in LEG_SYNC_INDICES]
+                         if euler_cache is not None else None),
     )
     root_keyframes = leg_kf.copy()
 
@@ -535,12 +618,14 @@ def reduce_keyframes(
 
         prefer = lh_prefer if 22 <= j < 37 else (rh_prefer if j >= 37 else None)
         bone_keyframes[j] = reduce_single_bone_hermite(
-            quats[:, j, :], tol_j, hard_j, clamp_indices=clamp_j, prefer_mask=prefer, max_iters=max_iters
+            quats[:, j, :], tol_j, hard_j, clamp_indices=clamp_j, prefer_mask=prefer, max_iters=max_iters,
+            interpolation=interpolation, eulers=(euler_cache[j] if euler_cache is not None else None),
         )
 
     # 3. 误差与压缩率统计
     poses_rec, trans_rec = reconstruct_from_per_bone_keyframes(
-        T, poses_np, trans_np, bone_keyframes, root_keyframes, clamp_indices=global_clamp
+        T, poses_np, trans_np, bone_keyframes, root_keyframes, clamp_indices=global_clamp,
+        interpolation=interpolation,
     )
     quats_rec = axis_angle_to_quat(poses_rec)
     rot_err = quat_geodesic_angle_deg(quats, quats_rec)

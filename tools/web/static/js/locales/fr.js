@@ -1089,4 +1089,13 @@ export default Object.freeze({
   "view.controls_source": "Déposez une vidéo ou cliquez pour choisir une source",
   "view.controls_properties": "Cliquez ou faites glisser les paramètres",
   "view.controls_outliner": "Cliquez sur une tâche pour changer",
+  "export.sparse_keyframes": "Exporter les keyframes réduites",
+  "export.sparse_keyframes_hint": "Cette tâche a déjà des keyframes réduites ; l’export utilisera automatiquement uniquement les clés éparses.",
+  "keyframes.target_button": "Réduire le retarget",
+  "keyframes.target_computing": "Réduction du retarget…",
+  "keyframes.target_recompute": "Réduire à nouveau le retarget",
+  "keyframes.target_failed": "Échec de la réduction du retarget",
+  "keyframes.target_rotation": "Tolérance de rotation (°)",
+  "keyframes.target_position": "Tolérance de position (m)",
+  "keyframes.target_hint": "Tolérances de la cible : rotation en degrés, position en mètres ; plus petit = plus de clés.",
 });

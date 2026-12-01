@@ -1090,5 +1090,14 @@ export default Object.freeze({
   "camera.gravity_legacy_fallback": "This older result estimated the ground from the person in some shots. Install GeoCalib and recompute the camera.",
   "camera.gravity_unverified": "This result has no image-gravity verification record; ground-tilt reliability is unknown.",
   "server.geocalib_runtime_missing": "Image-gravity components are missing. Repair or update the application; source-camera recovery will be degraded.",
-  "server.geocalib_unsupported_device": "This device does not support image gravity; source-camera recovery will be degraded."
+  "server.geocalib_unsupported_device": "This device does not support image gravity; source-camera recovery will be degraded.",
+  "export.sparse_keyframes": "Export reduced keyframes",
+  "export.sparse_keyframes_hint": "This task has reduced keyframes; export will automatically use only the sparse keys.",
+  "keyframes.target_button": "Reduce retarget",
+  "keyframes.target_computing": "Reducing retarget…",
+  "keyframes.target_recompute": "Reduce retarget again",
+  "keyframes.target_failed": "Retarget reduction failed",
+  "keyframes.target_rotation": "Rotation tolerance (°)",
+  "keyframes.target_position": "Position tolerance (m)",
+  "keyframes.target_hint": "Target tolerances: rotation in degrees, position in metres; smaller values keep more keys.",
 });

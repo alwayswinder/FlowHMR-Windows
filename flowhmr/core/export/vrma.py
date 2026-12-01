@@ -61,7 +61,7 @@ def _motion_arrays(motion, start_frame):
         from flowhmr.multishot.timeline import held_indices, validity
 
         held = held_indices(validity(motion["valid_frames"], len(poses)))
-        poses, translation = poses[held], translation[held]
+        poses, translation, times = poses[held], translation[held], times[held]
     return poses, translation, times
 
 
@@ -159,8 +159,27 @@ def _quaternions(rotations):
     return _float32(values)
 
 
-def _encode(motion, reference_path, start_frame, floor):
+def _encode(motion, reference_path, start_frame, floor, sparse_keyframes=None):
+    source_frames = np.asarray(motion["poses"]).size // (_JOINT_COUNT * 3)
     poses, translation, times = _motion_arrays(motion, start_frame)
+    if sparse_keyframes is not None and "valid_frames" in motion:
+        from flowhmr.multishot.timeline import held_indices, validity
+
+        held = held_indices(validity(motion["valid_frames"], source_frames))
+        remap = {int(old): new for new, old in enumerate(held)}
+
+        def remap_frames(frames):
+            selected = sorted({remap[int(frame)] for frame in frames if int(frame) in remap})
+            if not selected or selected[0] != 0:
+                selected.insert(0, 0)
+            if selected[-1] != len(held) - 1:
+                selected.append(len(held) - 1)
+            return selected
+
+        sparse_keyframes = {
+            "bone_keyframes": [remap_frames(frames) for frames in sparse_keyframes["bone_keyframes"]],
+            "root_keyframes": remap_frames(sparse_keyframes["root_keyframes"]),
+        }
     rest, parents, basis, source_hips = _rest_skeleton(reference_path, motion)
     locations = _float32(translation + source_hips - np.array((0., floor, 0.)))
     nodes = [{"name": name, "translation": offset.tolist()} for name, offset in zip(_JOINT_NAMES, rest)]
@@ -179,11 +198,21 @@ def _encode(motion, reference_path, start_frame, floor):
 
     time_input = add_accessor(times, "SCALAR", min=[float(times[0])], max=[float(times[-1])])
 
-    def add_track(joint, path, values, kind):
+    def add_track(joint, path, values, kind, frames=None):
+        if frames is None:
+            track_input = time_input
+        else:
+            selected = np.asarray(frames, dtype=np.int64)
+            if not selected.size:
+                selected = np.unique(np.asarray([0, len(times) - 1], dtype=np.int64))
+            track_times = times[selected]
+            track_input = add_accessor(track_times, "SCALAR", min=[float(track_times[0])], max=[float(track_times[-1])])
+            values = values[selected]
         channels.append({"sampler": len(samplers), "target": {"node": joint, "path": path}})
-        samplers.append({"input": time_input, "output": add_accessor(values, kind), "interpolation": "LINEAR"})
+        samplers.append({"input": track_input, "output": add_accessor(values, kind), "interpolation": "LINEAR"})
 
-    add_track(0, "translation", locations, "VEC3")
+    add_track(0, "translation", locations, "VEC3",
+              sparse_keyframes["root_keyframes"] if sparse_keyframes is not None else None)
     neck_pitch = Rotation.from_euler("x", VRM_NECK_PITCH, degrees=True).as_matrix()
     for joint, parent in enumerate(parents):
         # Convert a source local rotation between the corrected rest axes of
@@ -193,7 +222,8 @@ def _encode(motion, reference_path, start_frame, floor):
             rotations = basis[parent].T @ rotations
         if _JOINT_NAMES[joint] == "neck":
             rotations = rotations @ neck_pitch
-        add_track(joint, "rotation", _quaternions(rotations), "VEC4")
+        add_track(joint, "rotation", _quaternions(rotations), "VEC4",
+                  sparse_keyframes["bone_keyframes"][joint] if sparse_keyframes is not None else None)
 
     document = {
         "asset": {"version": "2.0", "generator": "FlowHMR"},
@@ -210,12 +240,12 @@ def _encode(motion, reference_path, start_frame, floor):
     return header, data
 
 
-def export_vrma(npz_data, outname, *, reference_path, start_frame=0, floor=0.):
+def export_vrma(npz_data, outname, *, reference_path, start_frame=0, floor=0., sparse_keyframes=None):
     """Export one person, using the final corrected motion and source time offset."""
     if not isinstance(npz_data, Mapping):
         with np.load(npz_data, allow_pickle=False) as source:
             npz_data = {key: source[key] for key in ("poses", "trans", "betas", "mocap_framerate") if key in source}
-    header, data = _encode(npz_data, reference_path, start_frame, floor)
+    header, data = _encode(npz_data, reference_path, start_frame, floor, sparse_keyframes)
     size = 28 + len(header) + len(data)
     if size >= 1 << 32:
         raise ValueError("VRMA exceeds the GLB size limit")
