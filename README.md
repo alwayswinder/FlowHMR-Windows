@@ -6,13 +6,13 @@
 
 **[下载 Windows 便携版](https://github.com/xiaoerofficial021-collab/FlowHMR-Windows/releases/latest/download/FlowHMR-Windows.zip)** · [查看发布说明](https://github.com/xiaoerofficial021-collab/FlowHMR-Windows/releases/latest) · [FlowHMR 论文](https://arxiv.org/abs/2610.03691)
 
-## v0.4.1 更新
+## v0.4.2 更新
 
-- **逐骨骼关键帧精简。** 可按手臂、手腕+手指、躯干、下肢分别调整容差；时间轴通道支持缩放、平移和播放头同步，原始 `motion.npz` 不变。
-- **动画导出统一使用精简结果。** 源动作用于 FlowHMR、通用 Mixamo/Maya/MetaHuman 模板、通用 VMD 和 VRMA；当前角色重定向后的 FBX、PMX VMD 和 VRM GLB 使用目标精简缓存。没有对应精简结果时保持逐帧。
-- **目标角色预览与接触稳定。** 重定向后可对目标骨骼再次精简；根和双腿共用关键帧，并校验脚底世界坐标误差。目标缓存随角色或重定向参数变化而失效，需要重新精简。
+- **修复手部平滑。** 手部观测稀疏时只平滑有效观测，6D 旋转按正确布局写入；短动作不再报错。
+- **修复 PMX 手指重定向。** 目标手指按绑定姿态相对父级求解，VMD 写入与预览一致，手指不再扭转。
+- **补全运动修正组件。** 便携包内置原生 `motion_correction` 与 `rgbmocap_correction`，打包时校验运行时导入。
 
-[完整更新说明](docs/release-windows.md) · [上一版 v0.3.9](docs/release-windows-v0.3.9.md)
+[完整更新说明](docs/release-windows.md) · [上一版 v0.4.1](docs/release-windows-v0.4.1.md)
 
 ## 最低配置与支持设备
 
