@@ -121,7 +121,9 @@ export function genericVmdRig(motion, offsets) {
     const aliases = [...LEFT, ...RIGHT].map((name) => name.replace("ＩＫ","IK"));
     const outputBones = bones.slice();
     const byName = new Map(outputBones.map(({name,index}) => [name,index]));
-    const sourceTracks = rig.vmd.tracks;
+    const sourceTracks = rig.vmd.tracks.map((track) => ({
+      ...track, sourceJoint: rig.sourceToTarget.indexOf(track.index),
+    }));
     const extraTracks = [];
     for (const side of ["左","右"]) {
       const source = sourceTracks.findIndex(({name}) => name === side + "つま先");
@@ -143,10 +145,13 @@ export function genericVmdRig(motion, offsets) {
     const qs = new Float32Array(sourceTracks.length * 4), ts = new Float32Array(sourceTracks.length * 3);
     return {
       rest:{ ...rest, bones:outputBones },
+      sourceToTarget:rig.sourceToTarget,
       cameraRig:rig.cameraRig,
       dispose() { geometry.dispose(); },
       vmd:{
-        tracks:[...sourceTracks,...extraTracks.map(({name}) => ({name,index:byName.get(name)}))],
+        tracks:[...sourceTracks,...extraTracks.map(({name,source}) => ({
+          name,index:byName.get(name), sourceJoint:sourceTracks[source]?.sourceJoint ?? -1,
+        }))],
         ikNames,
         ikEnabledNames:rig.vmd.ikEnabledNames.flatMap(ikAliases),
         rootBoneIndex:bind,

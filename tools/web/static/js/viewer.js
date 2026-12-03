@@ -11,6 +11,8 @@ import { applySourceCamera, sourceViewport, pelvisCameraTransform, animatedCamer
 import { sampleFrame, sameFrameSegment, scenePlacement, sceneActorVisible } from './frame-sample.js';
 import { cameraQualityMessage } from './camera-messages.js';
 import { bindSourceCamera } from './source-camera-controls.js';
+import { TARGET_KEYFRAME_DEFAULTS, bakeTargetMotion, reduceTargetMotion, buildTargetChannels,
+  writeTargetLocalAt } from './target-keyframes.js';
 
 const BODY_STORAGE = "flowhmr-body-variant";
 const MOUSE_MODE_STORAGE = "flowhmr-mouse-mode";
@@ -135,7 +137,8 @@ export function initViewer(preview) {
   window.__viewer = { get camera() { return camera; }, controls, zoom,
     get renderCount() { return renderer.info.render.frame; },
     get groundHeight() { return floor.position.y; },
-    get skeleton() { return actors[0]?.skeleton?.group; }, get actors() { return actors; } };  // for automated tests
+    get skeleton() { return actors[0]?.skeleton?.group; }, get actors() { return actors; },
+    get targetCache() { return targetKeyframeCache; }, get character() { return character; } };  // for automated tests
 
   // Soft studio lighting: sky/ground ambient, a front-top key light that casts the floor
   // shadow (it follows the body, see setFrame), a cool fill from the side and a rim light.
@@ -210,6 +213,926 @@ export function initViewer(preview) {
     playing: false, speed: 1, lastT: 0,
     prevRoot: new THREE.Vector3(),
   };
+
+  // Reduced-keyframe channel inspector. The blue motion strip expands into a
+  // read-only canvas of per-channel keyframes. Reduction is idempotent server-side.
+  // Each lane is one actual bone/root channel, not the union of a whole limb.
+  // The old union rows were dense because 52 bones rarely share keyframe frames.
+  const SOURCE_KEYFRAME_CHANNELS = Object.freeze([
+    { key: "keyframes.left_hand", bones: [13, 16, 18, 20] },
+    { key: "keyframes.right_hand", bones: [14, 17, 19, 21] },
+    { key: "keyframes.left_fingers", bones: [22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36] },
+    { key: "keyframes.right_fingers", bones: [37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51] },
+    { key: "keyframes.torso_root", root: true, bones: [3, 6, 9, 12, 15] },
+    { key: "keyframes.left_leg", bones: [1, 4, 7, 10] },
+    { key: "keyframes.right_leg", bones: [2, 5, 8, 11] },
+  ]);
+  let keyframeSummary = null;
+  let sourceKeyframeSummary = null;
+  let targetKeyframeCache = null;
+  let targetKeyframeBusy = false;
+  let targetKeyframeController = null;
+  let keyframeDialogReset = { source: false, target: false };
+  let keyframeBusy = false;
+  let keyframePoll = 0;
+  let keyframeController = null;
+  let keyframeChannelsOpen = false;
+  let keyframeTimelineSize = null;
+  const KEYFRAME_GROUP_GAP = 0.8;
+  const KEYFRAME_MIN_X = 4;
+  const KEYFRAME_MIN_Y = 3;
+  let keyframeViewLabelWidth = 82;
+  const KEYFRAME_FONT = getComputedStyle(document.documentElement).getPropertyValue("--font").trim()
+    || "system-ui, sans-serif";
+  function buildKeyframeLayout(channels) {
+    let unit = 0;
+    const groups = [];
+    const lanes = [];
+    channels.forEach((channel, groupIndex) => {
+      const rootLanes = channel.root ? 1 : 0;
+      const boneLanes = channel.bones?.length || 0;
+      const count = rootLanes + boneLanes;
+      const start = unit;
+      for (let lane = 0; lane < count; lane += 1) {
+        const root = !!channel.root && lane < rootLanes;
+        lanes.push({
+          groupIndex, root,
+          bone: root ? undefined : channel.bones[lane - rootLanes],
+          start: unit, end: unit + 1, center: unit + 0.5,
+        });
+        unit += 1;
+      }
+      groups.push({ channel, start, end: unit, index: groupIndex });
+      if (groupIndex < channels.length - 1) unit += KEYFRAME_GROUP_GAP;
+    });
+    return { groups, lanes, total: unit };
+  }
+  let keyframeChannels = SOURCE_KEYFRAME_CHANNELS;
+  let keyframeLayout = buildKeyframeLayout(keyframeChannels);
+  const keyframeView = { xStart: 0, xEnd: 1, yStart: 0, yEnd: keyframeLayout.total };
+  const clampNumber = (value, low, high) => Math.min(high, Math.max(low, value));
+
+  function setKeyframeChannels(channels) {
+    const active = (keys) => Array.isArray(keys) && keys.some((frame) => Number(frame) > 0);
+    keyframeChannels = channels.map((channel) => ({
+      ...channel,
+      root: !!channel.root && active(keyframeSummary?.root_keyframes),
+      bones: (channel.bones ?? []).filter((bone) => active(keyframeSummary?.bone_keyframes?.[bone])),
+    })).filter((channel) => channel.root || channel.bones.length > 0);
+    keyframeLayout = buildKeyframeLayout(keyframeChannels);
+    keyframeView.yStart = 0;
+    keyframeView.yEnd = keyframeLayout.total;
+    syncKeyframeZoomBars();
+    if (keyframeChannelsOpen) drawKeyframeChannels();
+  }
+
+  function measureKeyframeLabelWidth() {
+    const context = $("keyframeChannelCanvas")?.getContext("2d");
+    if (!context) return 82;
+    context.save();
+    context.font = `12px ${KEYFRAME_FONT}`;
+    let width = 82;
+    for (const group of keyframeLayout.groups) {
+      width = Math.max(width, context.measureText(t(group.channel.key)).width + 14);
+    }
+    context.restore();
+    return Math.ceil(Math.min(180, width));
+  }
+
+  function keyframeFrameCount(summary = keyframeSummary) {
+    return Math.max(1, Number(summary?.frames) || state.meta?.num_frames || 1);
+  }
+
+  function clearKeyframeOverlay() {
+    const canvas = $("keyframeChannelCanvas");
+    if (canvas) {
+      const context = canvas.getContext("2d");
+      context?.clearRect(0, 0, canvas.width, canvas.height);
+      canvas.hidden = true;
+    }
+    if (keyframeChannelsOpen) setKeyframeChannelsOpen(false);
+    show("keyframeZoomXBar", false);
+    show("keyframeZoomYBar", false);
+    show("btnKeyframeChannels", false);
+  }
+
+  function setKeyframeButtonText(value) {
+    const label = $("btnKeyframes").querySelector("span");
+    if (label) setText(label, value);
+  }
+
+  function resetKeyframeView(summary) {
+    const frames = keyframeFrameCount(summary);
+    keyframeView.xStart = 0;
+    keyframeView.xEnd = Math.max(0, frames - 1);
+    keyframeView.yStart = 0;
+    keyframeView.yEnd = keyframeLayout.total;
+    syncKeyframeZoomBars();
+  }
+
+  function syncKeyframeZoomBars() {
+    const frames = keyframeFrameCount();
+    const maxX = Math.max(0, frames - 1);
+    const xSpan = Math.max(0, keyframeView.xEnd - keyframeView.xStart);
+    const xStart = clampNumber(keyframeView.xStart, 0, Math.max(0, maxX - xSpan));
+    keyframeView.xStart = xStart;
+    keyframeView.xEnd = Math.min(maxX, xStart + xSpan);
+    const yTotal = keyframeLayout.total;
+    const ySpan = Math.max(0, keyframeView.yEnd - keyframeView.yStart);
+    const yStart = clampNumber(keyframeView.yStart, 0, Math.max(0, yTotal - ySpan));
+    keyframeView.yStart = yStart;
+    keyframeView.yEnd = Math.min(yTotal, yStart + ySpan);
+
+    const xWindow = $("keyframeZoomXWindow");
+    const xStartHandle = $("keyframeZoomXStart");
+    const xEndHandle = $("keyframeZoomXEnd");
+    if (xWindow && maxX > 0) {
+      const left = (keyframeView.xStart / maxX) * 100;
+      const width = (Math.max(1, keyframeView.xEnd - keyframeView.xStart) / maxX) * 100;
+      xWindow.style.left = `${left}%`;
+      xWindow.style.width = `${width}%`;
+      xStartHandle.style.left = `${left}%`;
+      xEndHandle.style.left = `${Math.min(100, left + width)}%`;
+    } else if (xWindow) {
+      xWindow.style.left = "0%";
+      xWindow.style.width = "100%";
+      xStartHandle.style.left = "0%";
+      xEndHandle.style.left = "100%";
+    }
+
+    const yWindow = $("keyframeZoomYWindow");
+    const yStartHandle = $("keyframeZoomYStart");
+    const yEndHandle = $("keyframeZoomYEnd");
+    if (yWindow) {
+      const safeTotal = Math.max(1, yTotal);
+      const top = (keyframeView.yStart / safeTotal) * 100;
+      const height = (Math.max(1, keyframeView.yEnd - keyframeView.yStart) / safeTotal) * 100;
+      yWindow.style.top = `${top}%`;
+      yWindow.style.height = `${height}%`;
+      yStartHandle.style.top = `${top}%`;
+      yEndHandle.style.top = `${Math.min(100, top + height)}%`;
+    }
+  }
+
+  function setKeyframeChannelsOpen(open) {
+    const button = $("btnKeyframeChannels");
+    const editor = $("timelineTrack")?.closest(".timeline-editor");
+    const workspace = document.querySelector(".workspace");
+    if (!button || !editor || !workspace) return;
+    if (open && !keyframeChannelsOpen) {
+      if (keyframeTimelineSize === null) {
+        keyframeTimelineSize = workspace.style.getPropertyValue("--timeline-size") || "";
+      }
+      workspace.style.setProperty("--timeline-size", "470px");
+      resetKeyframeView(keyframeSummary);
+    } else if (!open && keyframeChannelsOpen) {
+      if (keyframeTimelineSize) workspace.style.setProperty("--timeline-size", keyframeTimelineSize);
+      else workspace.style.removeProperty("--timeline-size");
+      keyframeTimelineSize = null;
+      const editor = $("timelineTrack")?.closest(".timeline-editor");
+      editor?.classList.remove("keyframe-playhead-outside");
+      setGlobalTimelinePlayhead();
+    }
+    keyframeChannelsOpen = open;
+    button.setAttribute("aria-expanded", String(open));
+    editor.classList.toggle("channels-open", open);
+    const canvas = $("keyframeChannelCanvas");
+    if (canvas) canvas.hidden = !open;
+    show("keyframeZoomXBar", open);
+    show("keyframeZoomYBar", open);
+    if (open) {
+      syncKeyframeZoomBars();
+      requestAnimationFrame(drawKeyframeChannels);
+    }
+  }
+
+  function resetKeyframes() {
+    keyframeSummary = null;
+    sourceKeyframeSummary = null;
+    targetKeyframeCache = null;
+    targetKeyframeBusy = false;
+    targetKeyframeController?.abort();
+    targetKeyframeController = null;
+    keyframeDialogReset = { source: false, target: false };
+    keyframeBusy = false;
+    clearTimeout(keyframePoll);
+    keyframePoll = 0;
+    keyframeController?.abort();
+    keyframeController = null;
+    clearKeyframeOverlay();
+    const button = $("btnKeyframes");
+    if (button) {
+      button.disabled = true;
+      setKeyframeButtonText(m("keyframes.button"));
+    }
+  }
+
+  function boneFrames(summary, bone) {
+    const list = summary.bone_keyframes?.[bone];
+    if (!Array.isArray(list)) return [];
+    return list.map(Number).filter(Number.isFinite);
+  }
+
+  function setGlobalTimelinePlayhead() {
+    if (!state.meta || state.frame < 0) return;
+    const position = state.frame / Math.max(1, state.meta.num_frames - 1);
+    const track = $("timelineTrack");
+    track.style.removeProperty("--playhead-label");
+    track.style.setProperty("--playhead", `calc(${position * 100}% + ${12 - 24 * position}px)`);
+  }
+
+  function positionKeyframePlayhead() {
+    const track = $("timelineTrack");
+    const strip = track?.querySelector(".motion-strip");
+    if (!track || !strip) return;
+    const editor = track.closest(".timeline-editor");
+    if (!keyframeChannelsOpen || !keyframeSummary) {
+      editor?.classList.remove("keyframe-playhead-outside");
+      return;
+    }
+    const frames = keyframeFrameCount();
+    const maxX = Math.max(0, frames - 1);
+    const xStart = clampNumber(keyframeView.xStart, 0, maxX);
+    const xEnd = Math.min(maxX, Math.max(xStart + 1, keyframeView.xEnd));
+    if (state.frame < xStart || state.frame > xEnd) {
+      editor?.classList.add("keyframe-playhead-outside");
+      return;
+    }
+    editor?.classList.remove("keyframe-playhead-outside");
+    const trackRect = track.getBoundingClientRect();
+    const stripRect = strip.getBoundingClientRect();
+    const ratio = (state.frame - xStart) / Math.max(1, xEnd - xStart);
+    const x = stripRect.left - trackRect.left + keyframeViewLabelWidth
+      + ratio * (stripRect.width - keyframeViewLabelWidth - 8);
+    const labelHalf = Math.max(12, ($("playhead")?.offsetWidth || 24) / 2 + 2);
+    const labelX = clampNumber(x, labelHalf, Math.max(labelHalf, track.clientWidth - labelHalf));
+    track.style.setProperty("--playhead", `${x}px`);
+    track.style.setProperty("--playhead-label", `${labelX}px`);
+  }
+
+  function pageKeyframeViewForPlayback() {
+    if (!keyframeChannelsOpen || !state.playing || !keyframeSummary) return;
+    const frames = keyframeFrameCount();
+    const maxX = Math.max(0, frames - 1);
+    const span = Math.max(1, keyframeView.xEnd - keyframeView.xStart);
+    if (span >= maxX - 0.5) return;
+    let start = keyframeView.xStart;
+    if (state.frame > keyframeView.xEnd) {
+      start = state.frame - span * 0.12;
+    } else if (state.frame < keyframeView.xStart) {
+      start = state.frame - span * 0.88;
+    } else {
+      return;
+    }
+    start = clampNumber(start, 0, Math.max(0, maxX - span));
+    if (Math.abs(start - keyframeView.xStart) < 0.01) return;
+    keyframeView.xStart = start;
+    keyframeView.xEnd = start + span;
+    syncKeyframeZoomBars();
+    drawKeyframeChannels();
+  }
+
+  function frameAtTimelineX(clientX) {
+    const strip = $("timelineTrack")?.querySelector(".motion-strip");
+    if (!strip) return 0;
+    const rect = strip.getBoundingClientRect();
+    const plotWidth = Math.max(1, rect.width - keyframeViewLabelWidth - 8);
+    const ratio = clampNumber((clientX - rect.left - keyframeViewLabelWidth) / plotWidth, 0, 1);
+    const frames = keyframeFrameCount();
+    const start = clampNumber(keyframeView.xStart, 0, Math.max(0, frames - 1));
+    const end = Math.min(Math.max(0, frames - 1), Math.max(start + 1, keyframeView.xEnd));
+    return Math.round(start + ratio * (end - start));
+  }
+
+  function beginKeyframeSeek(event) {
+    if (!keyframeChannelsOpen || !keyframeSummary || event.altKey || event.button !== 0) return;
+    if (event.target.closest?.(".timeline-zoom-x, .timeline-zoom-y, .timeline-channels-toggle, #playhead")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const seek = (moveEvent) => jumpTo(frameAtTimelineX(moveEvent.clientX));
+    seek(event);
+    const move = (moveEvent) => seek(moveEvent);
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  }
+
+  function beginPlayheadDrag(event) {
+    if (!keyframeChannelsOpen || !keyframeSummary || event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    jumpTo(frameAtTimelineX(event.clientX));
+    const move = (moveEvent) => jumpTo(frameAtTimelineX(moveEvent.clientX));
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  }
+
+  function drawKeyframeChannels() {
+    const summary = keyframeSummary;
+    const canvas = $("keyframeChannelCanvas");
+    const strip = $("timelineTrack")?.querySelector(".motion-strip");
+    if (!summary || !canvas || !strip || !keyframeChannelsOpen) return;
+    const width = Math.max(1, Math.round(strip.clientWidth));
+    const height = Math.max(1, Math.round(strip.clientHeight));
+    if (!width || !height) return;
+    const ratio = Math.min(window.devicePixelRatio || 1, 2);
+    if (canvas.width !== Math.round(width * ratio) || canvas.height !== Math.round(height * ratio)) {
+      canvas.width = Math.round(width * ratio);
+      canvas.height = Math.round(height * ratio);
+    }
+    canvas.style.width = `${width}px`;
+    canvas.style.height = `${height}px`;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+    keyframeViewLabelWidth = measureKeyframeLabelWidth();
+    const labelWidth = keyframeViewLabelWidth;
+    const top = 22;
+    const bottom = 6;
+    const plotX = labelWidth;
+    const plotWidth = Math.max(1, width - labelWidth - 8);
+    const contentTop = top;
+    const contentHeight = Math.max(1, height - top - bottom);
+    const frames = keyframeFrameCount(summary);
+    const maxX = Math.max(0, frames - 1);
+    const xSpan = Math.max(1, keyframeView.xEnd - keyframeView.xStart);
+    const xStart = clampNumber(keyframeView.xStart, 0, maxX);
+    const xEnd = Math.min(maxX, Math.max(xStart + 1, keyframeView.xEnd));
+    const frameToX = (frame) => plotX + ((clampNumber(Number(frame), xStart, xEnd) - xStart) / Math.max(1, xEnd - xStart)) * (plotWidth - 1);
+    const yTotal = keyframeLayout.total;
+    const ySpan = Math.max(1, keyframeView.yEnd - keyframeView.yStart);
+    const yStart = clampNumber(keyframeView.yStart, 0, Math.max(0, yTotal - 1));
+    const yEnd = Math.min(yTotal, Math.max(yStart + 1, keyframeView.yEnd));
+    const unitToY = (unit) => contentTop + ((clampNumber(unit, yStart, yEnd) - yStart) / ySpan) * contentHeight;
+
+    ctx.textBaseline = "middle";
+    ctx.font = `10px ${KEYFRAME_FONT}`;
+    ctx.fillStyle = "#9fb9d0";
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.09)";
+    for (let i = 0; i < 5; i += 1) {
+      const fraction = i / 4;
+      const frame = Math.round(xStart + (xEnd - xStart) * fraction);
+      const x = plotX + fraction * (plotWidth - 1);
+      ctx.beginPath();
+      ctx.moveTo(x, top - 8);
+      ctx.lineTo(x, top + 1);
+      ctx.stroke();
+      ctx.fillText(String(frameNumber(frame)), Math.min(Math.max(x, 10), width - 22), 9);
+    }
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.12)";
+    ctx.beginPath();
+    ctx.moveTo(4, top - 10);
+    ctx.lineTo(width - 4, top - 10);
+    ctx.stroke();
+
+    keyframeLayout.groups.forEach((group) => {
+      const groupTop = Math.max(group.start, yStart);
+      const groupBottom = Math.min(group.end, yEnd);
+      if (groupBottom <= groupTop) return;
+      const y0 = unitToY(groupTop);
+      const y1 = unitToY(groupBottom);
+      if (group.index % 2 === 0) {
+        ctx.fillStyle = "rgba(255, 255, 255, 0.035)";
+        ctx.fillRect(0, y0 - 1, width, y1 - y0 + 2);
+      }
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.09)";
+      ctx.beginPath();
+      ctx.moveTo(4, y1 + 1);
+      ctx.lineTo(width - 4, y1 + 1);
+      ctx.stroke();
+    });
+
+    const laneHeight = contentHeight / ySpan;
+    const diamond = Math.max(1, Math.min(4.2, laneHeight * 0.3));
+    keyframeLayout.lanes.forEach((lane) => {
+      if (lane.end <= yStart || lane.start >= yEnd) return;
+      const center = unitToY(lane.center);
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.055)";
+      ctx.beginPath();
+      ctx.moveTo(4, center);
+      ctx.lineTo(width - 4, center);
+      ctx.stroke();
+      const keys = lane.root ? summary.root_keyframes : boneFrames(summary, lane.bone);
+      if (!Array.isArray(keys) || !keys.length) return;
+      ctx.fillStyle = "#8fb3d1";
+      for (const frame of keys) {
+        const value = Number(frame);
+        if (!Number.isFinite(value) || value < xStart || value > xEnd) continue;
+        const x = frameToX(value);
+        ctx.beginPath();
+        ctx.moveTo(x, center - diamond);
+        ctx.lineTo(x + diamond, center);
+        ctx.lineTo(x, center + diamond);
+        ctx.lineTo(x - diamond, center);
+        ctx.closePath();
+        ctx.fill();
+      }
+    });
+
+    let previousLabelY = -Infinity;
+    keyframeLayout.groups.forEach((group) => {
+      const groupTop = Math.max(group.start, yStart);
+      const groupBottom = Math.min(group.end, yEnd);
+      if (groupBottom <= groupTop) return;
+      const labelY = unitToY(groupTop) + 9;
+      if (labelY > height - bottom - 4 || labelY < previousLabelY + 14 || unitToY(groupBottom) - labelY < 5) return;
+      previousLabelY = labelY;
+      ctx.fillStyle = "rgba(52, 76, 100, 0.92)";
+      ctx.fillRect(0, labelY - 7, labelWidth - 3, 14);
+      ctx.fillStyle = "#dce7f3";
+      ctx.font = `12px ${KEYFRAME_FONT}`;
+      ctx.fillText(t(group.channel.key), 5, labelY, labelWidth - 10);
+    });
+    syncKeyframeZoomBars();
+    positionKeyframePlayhead();
+  }
+
+  function bindKeyframeZoomDrag(axis, trackId, windowId, startId, endId) {
+    const track = $(trackId);
+    if (!track || track.dataset.zoomBound === "1") return;
+    track.dataset.zoomBound = "1";
+    const startHandle = $(startId), endHandle = $(endId), windowEl = $(windowId);
+    const begin = (event, mode) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const rect = track.getBoundingClientRect();
+      const origin = { ...keyframeView };
+      const startX = event.clientX, startY = event.clientY;
+      const frames = keyframeFrameCount();
+      const maxX = Math.max(0, frames - 1);
+      const totalY = keyframeLayout.total;
+      const move = (moveEvent) => {
+        if (axis === "x") {
+          const max = maxX;
+          const minSpan = Math.min(max, KEYFRAME_MIN_X);
+          const delta = ((moveEvent.clientX - startX) / Math.max(1, rect.width)) * max;
+          if (mode === "start") {
+            keyframeView.xStart = clampNumber(origin.xStart + delta, 0, origin.xEnd - minSpan);
+            keyframeView.xEnd = origin.xEnd;
+          } else if (mode === "end") {
+            keyframeView.xStart = origin.xStart;
+            keyframeView.xEnd = clampNumber(origin.xEnd + delta, origin.xStart + minSpan, max);
+          } else {
+            const span = origin.xEnd - origin.xStart;
+            const nextStart = clampNumber(origin.xStart + delta, 0, Math.max(0, max - span));
+            keyframeView.xStart = nextStart;
+            keyframeView.xEnd = nextStart + span;
+          }
+        } else {
+          const total = totalY;
+          const minSpan = Math.min(total, KEYFRAME_MIN_Y);
+          const delta = ((moveEvent.clientY - startY) / Math.max(1, rect.height)) * total;
+          if (mode === "start") {
+            keyframeView.yStart = clampNumber(origin.yStart + delta, 0, origin.yEnd - minSpan);
+            keyframeView.yEnd = origin.yEnd;
+          } else if (mode === "end") {
+            keyframeView.yStart = origin.yStart;
+            keyframeView.yEnd = clampNumber(origin.yEnd + delta, origin.yStart + minSpan, total);
+          } else {
+            const span = origin.yEnd - origin.yStart;
+            const nextStart = clampNumber(origin.yStart + delta, 0, Math.max(0, total - span));
+            keyframeView.yStart = nextStart;
+            keyframeView.yEnd = nextStart + span;
+          }
+        }
+        syncKeyframeZoomBars();
+        drawKeyframeChannels();
+      };
+      const up = () => {
+        window.removeEventListener("pointermove", move);
+        window.removeEventListener("pointerup", up);
+      };
+      window.addEventListener("pointermove", move);
+      window.addEventListener("pointerup", up);
+    };
+    startHandle?.addEventListener("pointerdown", (event) => begin(event, "start"));
+    endHandle?.addEventListener("pointerdown", (event) => begin(event, "end"));
+    windowEl?.addEventListener("pointerdown", (event) => begin(event, "move"));
+  }
+
+  function initKeyframeZoomBars() {
+    bindKeyframeZoomDrag("x", "keyframeZoomXTrack", "keyframeZoomXWindow", "keyframeZoomXStart", "keyframeZoomXEnd");
+    bindKeyframeZoomDrag("y", "keyframeZoomYTrack", "keyframeZoomYWindow", "keyframeZoomYStart", "keyframeZoomYEnd");
+  }
+
+  function zoomKeyframeTimeline(event) {
+    if (!keyframeChannelsOpen || !keyframeSummary) return;
+    if (event.target.closest?.(".timeline-zoom-x, .timeline-zoom-y")) return;
+    event.preventDefault();
+    const strip = $("timelineTrack")?.querySelector(".motion-strip");
+    if (!strip) return;
+    const rect = strip.getBoundingClientRect();
+    const frames = keyframeFrameCount();
+    const maxX = Math.max(0, frames - 1);
+    if (event.shiftKey) {
+      const total = keyframeLayout.total;
+      const span = Math.max(1, keyframeView.yEnd - keyframeView.yStart);
+      const ratio = clampNumber((event.clientY - rect.top) / Math.max(1, rect.height), 0, 1);
+      const anchor = keyframeView.yStart + ratio * span;
+      const minSpan = Math.min(total, KEYFRAME_MIN_Y);
+      const nextSpan = clampNumber(span * (event.deltaY < 0 ? 0.8 : 1.25), minSpan, total);
+      const nextStart = clampNumber(anchor - ratio * nextSpan, 0, Math.max(0, total - nextSpan));
+      keyframeView.yStart = nextStart;
+      keyframeView.yEnd = nextStart + nextSpan;
+    } else {
+      const span = Math.max(1, keyframeView.xEnd - keyframeView.xStart);
+      const ratio = clampNumber((event.clientX - rect.left - keyframeViewLabelWidth) / Math.max(1, rect.width - keyframeViewLabelWidth - 8), 0, 1);
+      const anchor = keyframeView.xStart + ratio * span;
+      const minSpan = Math.min(maxX, KEYFRAME_MIN_X);
+      const nextSpan = clampNumber(span * (event.deltaY < 0 ? 0.8 : 1.25), minSpan, maxX);
+      const nextStart = clampNumber(anchor - ratio * nextSpan, 0, Math.max(0, maxX - nextSpan));
+      keyframeView.xStart = nextStart;
+      keyframeView.xEnd = nextStart + nextSpan;
+    }
+    syncKeyframeZoomBars();
+    drawKeyframeChannels();
+  }
+
+  function beginKeyframeViewportPan(event) {
+    if (!keyframeChannelsOpen || event.button !== 1) return;
+    if (event.target.closest?.(".timeline-zoom-x, .timeline-zoom-y")) return;
+    const strip = $("timelineTrack")?.querySelector(".motion-strip");
+    if (!strip) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const rect = strip.getBoundingClientRect();
+    const origin = { ...keyframeView };
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const frames = keyframeFrameCount();
+    const maxX = Math.max(0, frames - 1);
+    const totalY = keyframeLayout.total;
+    const plotWidth = Math.max(1, rect.width - keyframeViewLabelWidth - 8);
+    const plotHeight = Math.max(1, rect.height - 28);
+    const move = (moveEvent) => {
+      const xSpan = origin.xEnd - origin.xStart;
+      const ySpan = origin.yEnd - origin.yStart;
+      const deltaX = ((moveEvent.clientX - startX) / plotWidth) * xSpan;
+      const deltaY = ((moveEvent.clientY - startY) / plotHeight) * ySpan;
+      keyframeView.xStart = clampNumber(origin.xStart - deltaX, 0, Math.max(0, maxX - xSpan));
+      keyframeView.xEnd = keyframeView.xStart + xSpan;
+      keyframeView.yStart = clampNumber(origin.yStart - deltaY, 0, Math.max(0, totalY - ySpan));
+      keyframeView.yEnd = keyframeView.yStart + ySpan;
+      syncKeyframeZoomBars();
+      drawKeyframeChannels();
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  }
+
+  function renderKeyframes(summary) {
+    if (!summary?.available || state.jobId !== summary.job_id) return;
+    sourceKeyframeSummary = summary;
+    keyframeDialogReset.source = false;
+    if (retargetPreviewActive()) {
+      syncKeyframePresentation();
+      return;
+    }
+    keyframeSummary = summary;
+    setKeyframeChannels(SOURCE_KEYFRAME_CHANNELS);
+    const showChannels = keyframeLayout.lanes.length > 0;
+    show("btnKeyframeChannels", showChannels);
+    setKeyframeButtonText(m("keyframes.button"));
+    syncKeyframePresentation();
+    if (!showChannels) {
+      setKeyframeChannelsOpen(false);
+      return;
+    }
+    if (keyframeChannelsOpen) requestAnimationFrame(drawKeyframeChannels);
+  }
+
+  function retargetPreviewActive() {
+    return !!character.active && !sourceBodyPreview();
+  }
+
+  function activeTargetActor() {
+    if (!retargetPreviewActive()) return null;
+    const focused = character.focused;
+    if (focused?.character) return focused;
+    return actors.find((actor) => actor.character) ?? null;
+  }
+
+  function targetSummary(cache) {
+    return {
+      available: true, target: true, job_id: state.jobId, frames: cache.frames,
+      bone_keyframes: cache.framesByNode,
+      root_keyframes: cache.framesByNode[cache.rootBoneNode] || cache.framesByNode[0] || [],
+      per_bone_counts: cache.framesByNode.map((frames) => frames.length),
+      union_count: new Set(cache.framesByNode.flat()).size,
+      params: cache.params,
+    };
+  }
+
+  function activateTargetKeyframes(actor) {
+    const cache = targetKeyframeCache;
+    if (!cache || cache.actorId !== actor.id || cache.asset !== actor.character?.asset) return false;
+    keyframeSummary = targetSummary(cache);
+    setKeyframeChannels(cache.channels);
+    const visible = keyframeLayout.lanes.length > 0;
+    show("btnKeyframeChannels", visible);
+    if (visible && !keyframeChannelsOpen) setKeyframeChannelsOpen(true);
+    else if (keyframeChannelsOpen) requestAnimationFrame(drawKeyframeChannels);
+    return true;
+  }
+
+  function removeTargetKeyframes() {
+    targetKeyframeController?.abort();
+    targetKeyframeController = null;
+    targetKeyframeBusy = false;
+    targetKeyframeCache = null;
+    for (const actor of actors) {
+      if (!actor.character) continue;
+      delete actor.character.targetKeyframeParams;
+      delete actor.character.targetLowerFrames;
+      delete actor.character.targetKeyframeCache;
+    }
+    if (keyframeSummary?.target) keyframeSummary = null;
+  }
+
+  function applyTargetKeyframes(actor, frame) {
+    const cache = targetKeyframeCache;
+    if (!cache || cache.actorId !== actor.id || cache.asset !== actor.character?.asset) return false;
+    if (!Number.isFinite(frame) || frame < 0 || frame >= cache.frames) return false;
+    const data = { positions: cache.positions, rotations: cache.rotations, scales: cache.scales };
+    for (let i = 0; i < cache.nodes.length; i++) {
+      const keys = cache.framesByNode[i];
+      if (keys.length) writeTargetLocalAt(cache.nodes[i], data, i, keys, frame);
+    }
+    actor.character.mesh.updateMatrixWorld(true);
+    return true;
+  }
+
+  function syncKeyframePresentation() {
+    const target = activeTargetActor();
+    if (target) {
+      show("btnKeyframes", true);
+      $("btnKeyframes").disabled = targetKeyframeBusy;
+      setKeyframeButtonText(targetKeyframeBusy ? m("keyframes.computing") : m("keyframes.button"));
+      if (!activateTargetKeyframes(target)) {
+        setKeyframeChannelsOpen(false);
+        show("btnKeyframeChannels", false);
+        if (keyframeSummary && !keyframeSummary.target) keyframeSummary = sourceKeyframeSummary;
+        setKeyframeChannels(SOURCE_KEYFRAME_CHANNELS);
+      }
+      return;
+    }
+    if (!state.jobId) return;
+    show("btnKeyframes", true);
+    $("btnKeyframes").disabled = keyframeBusy;
+    setKeyframeButtonText(keyframeBusy ? m("keyframes.computing") : m("keyframes.button"));
+    if (keyframeSummary !== sourceKeyframeSummary) {
+      keyframeSummary = sourceKeyframeSummary;
+      setKeyframeChannels(SOURCE_KEYFRAME_CHANNELS);
+    }
+    const showChannels = keyframeLayout.lanes.length > 0;
+    show("btnKeyframeChannels", showChannels);
+    if (keyframeChannelsOpen) requestAnimationFrame(drawKeyframeChannels);
+  }
+  async function reduceTargetCharacter(params) {
+    const actor = activeTargetActor();
+    const entry = actor?.character;
+    if (!actor || !entry || targetKeyframeBusy) return;
+    const frames = Number(entry.motion?.frames ?? state.meta?.num_frames ?? 0);
+    if (frames < 2) return;
+    const controller = new AbortController();
+    targetKeyframeController?.abort();
+    targetKeyframeController = controller;
+    targetKeyframeBusy = true;
+    setPlaying(false);
+    show("btnKeyframes", true);
+    $("btnKeyframes").disabled = true;
+    setKeyframeButtonText(m("keyframes.computing"));
+    const isCurrent = () => !controller.signal.aborted && targetKeyframeController === controller
+      && actor.character === entry;
+    let baked = null;
+    try {
+      baked = await bakeTargetMotion(entry, { isCurrent });
+      const reduced = await reduceTargetMotion(baked, params, { isCurrent });
+      if (!isCurrent()) return;
+      const channels = buildTargetChannels(baked, reduced.framesByNode);
+      targetKeyframeCache = {
+        actorId: actor.id, asset: entry.asset, nodes: baked.nodes,
+        positions: baked.positions, rotations: baked.rotations, scales: baked.scales,
+        framesByNode: reduced.framesByNode, channels, frames,
+        rootBoneNode: baked.rootBoneNode, lowerFrames: reduced.lowerFrames,
+        params: { ...params }, metrics: reduced.metrics,
+      };
+      entry.targetKeyframeParams = { ...params };
+      entry.targetLowerFrames = reduced.lowerFrames.slice();
+      entry.targetKeyframeCache = targetKeyframeCache;
+      keyframeSummary = targetSummary(targetKeyframeCache);
+      setKeyframeChannels(channels);
+      show("btnKeyframeChannels", channels.length > 0);
+      if (channels.length) setKeyframeChannelsOpen(true);
+      else setKeyframeChannelsOpen(false);
+      setKeyframeButtonText(m("keyframes.button"));
+    } catch (error) {
+      if (error.name !== "AbortError") {
+        console.warn("target keyframes", error);
+        setKeyframeButtonText(m("keyframes.failed"));
+      }
+    } finally {
+      baked?.dispose();
+      if (targetKeyframeController !== controller) return;
+      targetKeyframeController = null;
+      targetKeyframeBusy = false;
+      if (activeTargetActor() === actor) {
+        $("btnKeyframes").disabled = false;
+        if (state.meta && state.frame >= 0) {
+          state.visualFrame = -1;
+          setFrame(state.frame);
+        }
+      }
+    }
+  }
+
+  async function pollKeyframes(jobId) {
+    const started = Date.now();
+    while (state.jobId === jobId) {
+      await new Promise((resolve) => { keyframePoll = setTimeout(resolve, 400); });
+      if (state.jobId !== jobId) return null;
+      const summary = await api.getReducedKeyframes(jobId);
+      if (summary?.available) return summary;
+      if (summary?.status === "error") throw new Error(summary.error || "keyframe reduction failed");
+      if (Date.now() - started > 120000) throw new Error("keyframe reduction timed out");
+    }
+    return null;
+  }
+
+  async function loadKeyframeSummary(jobId) {
+    keyframeController?.abort();
+    const controller = keyframeController = new AbortController();
+    try {
+      const summary = await api.getReducedKeyframes(jobId, controller.signal);
+      if (controller.signal.aborted || state.jobId !== jobId) return;
+      if (summary?.available) {
+        renderKeyframes(summary);
+        return;
+      }
+      clearKeyframeOverlay();
+      const button = $("btnKeyframes");
+      button.disabled = false;
+      setKeyframeButtonText(m("keyframes.button"));
+      if (summary?.status === "running") {
+        keyframeBusy = true;
+        button.disabled = true;
+        setKeyframeButtonText(m("keyframes.computing"));
+        const result = await pollKeyframes(jobId).catch(() => null);
+        keyframeBusy = false;
+        if (state.jobId !== jobId) return;
+        button.disabled = false;
+        if (result) renderKeyframes(result);
+        else setKeyframeButtonText(m("keyframes.button"));
+      }
+    } catch (error) {
+      if (error.name !== "AbortError") console.warn("keyframes", error);
+    } finally {
+      if (keyframeController === controller) keyframeController = null;
+    }
+  }
+
+  const KEYFRAME_PARAM_DEFAULTS = TARGET_KEYFRAME_DEFAULTS;
+
+  function currentKeyframeParams() {
+    const target = retargetPreviewActive();
+    const saved = target ? targetKeyframeCache?.params || {} : sourceKeyframeSummary?.params || {};
+    return {
+      ...KEYFRAME_PARAM_DEFAULTS,
+      ...saved,
+      torso_tol_deg: saved.torso_tol_deg ?? saved.upper_body_tol_deg ?? KEYFRAME_PARAM_DEFAULTS.torso_tol_deg,
+      arm_tol_deg: saved.arm_tol_deg ?? saved.upper_body_tol_deg ?? KEYFRAME_PARAM_DEFAULTS.arm_tol_deg,
+    };
+  }
+
+  function setKeyframeDialogParams(values = {}) {
+    const params = { ...currentKeyframeParams(), ...values };
+    $("keyframeParamTorso").value = String(params.torso_tol_deg);
+    $("keyframeParamArm").value = String(params.arm_tol_deg);
+    $("keyframeParamLower").value = String(params.lower_body_tol_deg);
+    $("keyframeParamContact").value = String(params.contact_lower_tol_deg);
+    $("keyframeParamHand").value = String(params.hand_tol_deg);
+    $("keyframeParamRoot").value = String(Math.round(params.root_tol_m * 1000 * 1000) / 1000);
+    $("keyframeParamIters").value = String(Math.round(params.max_iters));
+    $("keyframeParamPreserve").checked = params.preserve_snap !== false;
+  }
+
+  function readKeyframeDialogParams() {
+    const numbers = [...$("keyframeDialog").querySelectorAll('input[type="number"]')];
+    if (numbers.some((input) => !input.checkValidity())) throw appError("keyframes.invalid_param");
+    return {
+      torso_tol_deg: Number($("keyframeParamTorso").value),
+      arm_tol_deg: Number($("keyframeParamArm").value),
+      hand_tol_deg: Number($("keyframeParamHand").value),
+      lower_body_tol_deg: Number($("keyframeParamLower").value),
+      contact_lower_tol_deg: Number($("keyframeParamContact").value),
+      root_tol_m: Number($("keyframeParamRoot").value) / 1000,
+      preserve_snap: $("keyframeParamPreserve").checked,
+      max_iters: Math.round(Number($("keyframeParamIters").value)),
+    };
+  }
+
+  function sameKeyframeParams(a, b) {
+    if (!a || !b) return false;
+    for (const key of Object.keys(KEYFRAME_PARAM_DEFAULTS)) {
+      if (key === "preserve_snap" ? Boolean(a[key]) !== Boolean(b[key])
+        : Math.abs(Number(a[key]) - Number(b[key])) > 1e-9) return false;
+    }
+    return true;
+  }
+
+  function openKeyframeDialog() {
+    if (keyframeBusy || targetKeyframeBusy) return;
+    const dialog = $("keyframeDialog");
+    const mode = retargetPreviewActive() ? "target" : "source";
+    setKeyframeDialogParams(keyframeDialogReset[mode] ? KEYFRAME_PARAM_DEFAULTS : currentKeyframeParams());
+    setText($("keyframeApply"), m((mode === "target" ? targetKeyframeCache : sourceKeyframeSummary)
+      ? "keyframes.recompute" : "keyframes.start"));
+    setText($("keyframeDialogError"), "");
+    show("keyframeDialogError", false);
+    dialog.showModal();
+  }
+
+  function applyKeyframeDialog() {
+    let params;
+    try {
+      params = readKeyframeDialogParams();
+    } catch (error) {
+      setText($("keyframeDialogError"), error);
+      show("keyframeDialogError", true);
+      return;
+    }
+    const dialog = $("keyframeDialog");
+    if (dialog.open) dialog.close("reduce");
+    const mode = retargetPreviewActive() ? "target" : "source";
+    keyframeDialogReset[mode] = false;
+    if (mode === "target") {
+      void reduceTargetCharacter(params);
+      return;
+    }
+    if (keyframeSummary && keyframeSummary.params?.interpolation !== "fbx") {
+      void requestKeyframes(params);
+      return;
+    }
+    if (keyframeSummary && sameKeyframeParams(params, currentKeyframeParams())) return;
+    void requestKeyframes(params);
+  }
+
+  function revealComputedKeyframes(summary) {
+    renderKeyframes(summary);
+    if (keyframeSummary) setKeyframeChannelsOpen(true);
+  }
+
+  async function requestKeyframes(params = null) {
+    const jobId = state.jobId;
+    if (!jobId || keyframeBusy) return;
+    if (!params && keyframeSummary) {
+      renderKeyframes(keyframeSummary);
+      return;
+    }
+    keyframeBusy = true;
+    const button = $("btnKeyframes");
+    button.disabled = true;
+    setKeyframeButtonText(m("keyframes.computing"));
+    try {
+      const result = await api.reduceKeyframes(jobId, params || {});
+      if (state.jobId !== jobId) return;
+      if (result?.available) {
+        revealComputedKeyframes(result);
+        return;
+      }
+      if (result?.status === "running") {
+        const summary = await pollKeyframes(jobId);
+        if (summary) revealComputedKeyframes(summary);
+        return;
+      }
+      if (result?.status === "error") throw new Error(result.error || "keyframe reduction failed");
+      throw new Error("keyframe reduction unavailable");
+    } catch (error) {
+      console.warn("keyframes", error);
+      if (state.jobId === jobId) {
+        setKeyframeButtonText(m("keyframes.failed"));
+        setTimeout(() => {
+          if (!keyframeBusy && state.jobId === jobId) setKeyframeButtonText(m("keyframes.button"));
+        }, 2500);
+      }
+    } finally {
+      keyframeBusy = false;
+      if (state.jobId === jobId) button.disabled = false;
+    }
+  }
+
   const character = initPreviewCharacter(() => actors, (editedActor) => {
     const previewChanged = updateSourceAvailability();
     if (editedActor && !previewChanged) {
@@ -793,7 +1716,12 @@ export function initViewer(preview) {
     if (anchor) actor.character.rig.apply(Math.max(0, Math.min(f, meta.num_frames - 1)));
     if (!group.visible) return;
     if (actor.character && !sourceBodyPreview()) {
-      if (!anchor && (actor.character.mesh.visible || ($("retargetDialog").open && actor.skeleton?.group.visible))) actor.character.rig.apply(f);
+      const cached = applyTargetKeyframes(actor, f);
+      // PMX cached poses already contain the final native-IK/append result.
+      // Do not run the dense solver again and mix it with the sparse curves.
+      const needsDense = !cached || actor.character.asset.kind !== "pmx";
+      if (needsDense && !anchor && (actor.character.mesh.visible || ($("retargetDialog").open && actor.skeleton?.group.visible))) actor.character.rig.apply(f);
+      if (needsDense && cached) applyTargetKeyframes(actor, f);
       drawSkeletonFrame(actor, f);
       return;
     }
@@ -848,9 +1776,8 @@ export function initViewer(preview) {
     for (const actor of actors) drawActorFrame(actor, pose);
     updateFrameRoot(pose);
     updateSourceCamera();
+    setGlobalTimelinePlayhead();
     renderFrameCounter();
-    const position = pose / Math.max(1, m.num_frames - 1);
-    $("timelineTrack").style.setProperty("--playhead", `calc(${position * 100}% + ${12 - 24 * position}px)`);
     renderer.shadowMap.needsUpdate = true;
     invalidate();
   }
@@ -872,6 +1799,8 @@ export function initViewer(preview) {
       Math.min(end, frameNumber(rate === state.meta.fps ? state.frame : state.playbackPosition));
     $("frameLabel").textContent = `${frame} / ${end}`;
     $("playhead").textContent = frame;
+    pageKeyframeViewForPlayback();
+    positionKeyframePlayhead();
   }
   fpsSelect.onchange = () => {
     localStorage.setItem(fpsKey, fpsSelect.value);
@@ -1062,10 +1991,9 @@ export function initViewer(preview) {
     const target = e.target;
     if (e.defaultPrevented || e.isComposing || !(target instanceof Element)) return;
     if (e.code === "Space") {
-      const timelineControl = target.matches('.timeline-editor input[type="range"], #controls .transport, #btnPlay');
       if (!state.meta || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || target.isContentEditable
           || document.querySelector("dialog:modal")
-          || (!timelineControl && target.closest("input, select, textarea, button, summary, a[href]"))) return;
+          || target.closest('input:not([type="range"]), select, textarea, [contenteditable="true"]')) return;
       e.preventDefault();
       if (!e.repeat) $("btnPlay").click();
       return;
@@ -1188,6 +2116,7 @@ export function initViewer(preview) {
           : asset ? [({ mixamo: "Mixamo", metahuman: "MetaHuman", vrm: "VRM",custom:"FBX" })[asset.profile] ?? "PMX", asset.name]
             : ["SMPL-H", t(`view.${state.bodyVariant}`)])].filter(Boolean).join(" · "),
     ].join(" | "));
+    syncKeyframePresentation();
   }
 
   async function loadActor(person, variant, signal) {
@@ -1273,6 +2202,77 @@ export function initViewer(preview) {
       if (bodyController === change) { bodyController = null; bodySelect.disabled = false; }
     }
   });
+
+  const CONTROL_HINTS = [
+    [".viewer-wrap", "view.controls_viewport"],
+    [".timeline-editor", "view.controls_timeline"],
+    [".source-editor", "view.controls_source"],
+    [".properties-editor", "view.controls_properties"],
+    [".outliner-editor", "view.controls_outliner"],
+  ];
+  let activeControlHint = "view.controls_viewport";
+  function setControlHint(key) {
+    activeControlHint = key;
+    setText($("viewControlHint"), m(key));
+  }
+  function updateControlHint(target) {
+    if (!(target instanceof Element)) return;
+    for (const [selector, key] of CONTROL_HINTS) {
+      if (target.closest(selector)) {
+        setControlHint(key);
+        return;
+      }
+    }
+  }
+  document.addEventListener("pointerover", (event) => updateControlHint(event.target));
+  document.addEventListener("focusin", (event) => updateControlHint(event.target));
+  window.addEventListener("flowhmr:languagechange", () => setControlHint(activeControlHint));
+  setControlHint(activeControlHint);
+
+  $("btnKeyframes").addEventListener("click", () => { openKeyframeDialog(); });
+  $("keyframeApply").addEventListener("click", applyKeyframeDialog);
+  $("keyframeReset").addEventListener("click", () => {
+    keyframeDialogReset[retargetPreviewActive() ? "target" : "source"] = true;
+    setKeyframeDialogParams(KEYFRAME_PARAM_DEFAULTS);
+  });
+  $("keyframeDialogCancel").addEventListener("click", () => $("keyframeDialog").close("cancel"));
+  $("keyframeDialogCancelButton").addEventListener("click", () => $("keyframeDialog").close("cancel"));
+  $("keyframeDialog").querySelector("form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    applyKeyframeDialog();
+  });
+  $("btnKeyframeChannels").addEventListener("mousedown", (event) => event.preventDefault());
+  $("btnKeyframeChannels").addEventListener("focus", (event) => event.currentTarget.blur());
+  $("btnKeyframeChannels").addEventListener("click", () => {
+    setKeyframeChannelsOpen(!keyframeChannelsOpen);
+    $("btnKeyframeChannels").blur();
+  });
+  initKeyframeZoomBars();
+  $("timelineTrack").addEventListener("pointerdown", () => {
+    $("timelineTrack").focus({ preventScroll: true });
+  }, true);
+  $("timelineTrack").addEventListener("wheel", zoomKeyframeTimeline, { passive: false });
+  $("timelineTrack").addEventListener("pointerdown", beginKeyframeViewportPan, true);
+  $("timelineTrack").addEventListener("mousedown", (event) => {
+    if (event.button === 1) event.preventDefault();
+  });
+  $("timelineTrack").addEventListener("auxclick", (event) => {
+    if (event.button === 1) event.preventDefault();
+  });
+  $("timelineTrack").addEventListener("pointerdown", beginKeyframeSeek, true);
+  $("playhead").addEventListener("pointerdown", beginPlayheadDrag);
+  window.addEventListener("flowhmr:languagechange", () => {
+    if (keyframeChannelsOpen) drawKeyframeChannels();
+  });
+  window.addEventListener("flowhmr:characterchange", () => {
+    removeTargetKeyframes();
+    syncKeyframePresentation();
+  });
+  if (window.ResizeObserver) {
+    new ResizeObserver(() => {
+      if (keyframeSummary && keyframeChannelsOpen) drawKeyframeChannels();
+    }).observe($("timelineTrack"));
+  }
 
   return {
     showBipPreview(jobId, data) {
@@ -1360,7 +2360,6 @@ export function initViewer(preview) {
       const actor = person == null ? null : actors.find((a) => String(a.number) === String(person));
       return character.open(actor?.id);
     },
-    get focusedPerson() { return character.focused?.number; },
     getFbxActor(people, profile) {
       if (state.scene && people.length !== 1) return null;
       const actor = state.scene ? actors.find((a) => String(a.number) === String(people[0])) : actors[0];
@@ -1369,7 +2368,9 @@ export function initViewer(preview) {
         ? entry.asset.profile === "custom" && !entry.poseOffsets?.retarget
         : entry.asset.profile !== profile)) return null;
       return { asset:entry.asset, libraryId:entry.libraryId, motion:entry.motion, poseOffsets:entry.poseOffsets,
-        retargetTrial:entry.retargetTrial, sceneTrack:actor.sceneTrack, sourceStart:sourceStart(actor.meta) };
+        sceneTrack:actor.sceneTrack, sourceStart:sourceStart(actor.meta),
+        keyframeCache: targetKeyframeCache?.actorId === actor.id && targetKeyframeCache.asset === entry.asset
+          ? targetKeyframeCache : entry.targetKeyframeCache ?? null };
     },
     getRetargetActors(people) {
       const selected = new Set(people.map(String));
@@ -1381,6 +2382,8 @@ export function initViewer(preview) {
         start:state.scene ? sourceStart(a.meta)-sourceStart(state.meta) : 0,
         frames:state.meta.num_frames,
         sceneTrack:a.sceneTrack, sourceStart:sourceStart(state.meta),
+        keyframeCache: targetKeyframeCache?.actorId === a.id && targetKeyframeCache.asset === a.character.asset
+          ? targetKeyframeCache : a.character.targetKeyframeCache ?? null,
       }));
     },
     getPmxActors(people) {
@@ -1402,6 +2405,10 @@ export function initViewer(preview) {
         motion: actor.character?.motion,
         cameraStart: sourceStart(actor.meta),
         poseOffsets: actor.character?.poseOffsets,
+        keyframeParams: targetKeyframeCache?.actorId === actor.id ? targetKeyframeCache.params
+          : actor.character?.targetKeyframeParams ?? null,
+        lowerFrames: targetKeyframeCache?.actorId === actor.id ? targetKeyframeCache.lowerFrames
+          : actor.character?.targetLowerFrames ?? null,
       }));
     },
     setBodyVariants(names = ["neutral"], preferred = "neutral") {
@@ -1432,6 +2439,8 @@ export function initViewer(preview) {
       bodyController?.abort();
       bodyController = null;
       bodySelect.disabled = true;
+      resetKeyframes();
+      show("btnKeyframes", false);
       const load = loadController = new AbortController();
       const members = groupScene?.people ?? [{ id: jobId }];
       const inspections = members.map((p) => api.getInspection(p.id, load.signal).catch(() => null));
@@ -1474,6 +2483,9 @@ export function initViewer(preview) {
       syncSkeletonDisplay();
 
       setTimeline(meta.num_frames);
+      show("btnKeyframes", true);
+      $("btnKeyframes").disabled = false;
+      void loadKeyframeSummary(jobId);
       show("viewerEmpty", false);
       show("viewerTools", true);
       show("groundMenu", true);
@@ -1494,7 +2506,7 @@ export function initViewer(preview) {
       setPlaying(false);
       updateSourceAvailability();
       sourceCamera.preparePreview();
-      void character.showForJob();
+      void character.showForJob().finally(() => syncKeyframePresentation());
       void Promise.all(inspections).then((results) => {
         if (!load.signal.aborted && state.jobId === jobId) results.forEach((info, i) => setInspection(actors[i], info));
         if (loadController === load) loadController = null;
@@ -1524,6 +2536,8 @@ export function initViewer(preview) {
       renderer.shadowMap.needsUpdate = true;
       show("viewerEmpty", true);
       show("viewerTools", false);
+      resetKeyframes();
+      show("btnKeyframes", false);
       show("dlNpz", false);
       show("dlFbx", false);
       $("menuNpz").disabled = $("menuFbx").disabled = true;

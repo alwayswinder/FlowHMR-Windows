@@ -17,7 +17,7 @@ export async function bakeRetargetGlb(actors, stem, signal) {
     for (const actor of actors) {
       signal?.throwIfAborted();
       const { asset, motion, poseOffsets, offset, yaw, start, frames, fps,
-        sceneTrack = { offset, yaw }, sourceStart = 0 }=actor;
+        sceneTrack = { offset, yaw }, sourceStart = 0, keyframeCache = null }=actor;
       if (!Number.isInteger(start) || start < 0 || !Number.isInteger(frames) || frames < start+motion.frames ||
           !Number.isFinite(fps) || fps <= 0) throw appError("retarget.export_failed");
       const root=asset.clone();
@@ -86,7 +86,35 @@ export async function bakeRetargetGlb(actors, stem, signal) {
         }
       }
       rig.apply(0);
-      clips.push(scale,...data.flatMap(({node,position,rotation})=>[
+      let exportData = data;
+      if (keyframeCache) {
+        const cacheRoot = keyframeCache.nodes[0];
+        const cachePaths = new Map(keyframeCache.nodes.map((node, index) => {
+          const path = [];
+          for (let current = node; current && current !== cacheRoot; current = current.parent) {
+            path.unshift(current.parent.children.indexOf(current));
+          }
+          return [JSON.stringify(path), index];
+        }));
+        exportData = data.map(({ node, position, rotation }) => {
+          const path = [];
+          for (let current = node; current && current !== root; current = current.parent) {
+            path.unshift(current.parent.children.indexOf(current));
+          }
+          const index = cachePaths.get(JSON.stringify(path));
+          if (index === undefined) throw appError("retarget.export_failed");
+          const keys = [...new Set([0, ...keyframeCache.framesByNode[index].map((frame) => frame + start), frames - 1])]
+            .sort((a, b) => a - b);
+          const positionKeys = new Float32Array(keys.length * 3), rotationKeys = new Float32Array(keys.length * 4);
+          keys.forEach((frame, i) => {
+            positionKeys.set(position.subarray(frame * 3, frame * 3 + 3), i * 3);
+            rotationKeys.set(rotation.subarray(frame * 4, frame * 4 + 4), i * 4);
+          });
+          return { node, position:positionKeys, rotation:rotationKeys,
+            time:Float32Array.from(keys, (frame) => frame / fps) };
+        });
+      }
+      clips.push(scale,...exportData.flatMap(({node,position,rotation,time})=>[
         new VectorKeyframeTrack(node.uuid+".position",time,position).optimize(),
         new QuaternionKeyframeTrack(node.uuid+".quaternion",time,rotation).optimize(),
       ]));

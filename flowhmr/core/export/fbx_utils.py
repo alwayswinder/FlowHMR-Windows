@@ -167,12 +167,15 @@ def mat2euler_deg(R: np.ndarray, axes: str = DEFAULT_EULER_AXES) -> np.ndarray:
 
 
 def animate_single_channel(anim_layer, component, axis: str, values: np.ndarray, frame_duration: float,
-                           start_frame: int = 0, *, preroll=None) -> None:
+                           start_frame: int = 0, *, preroll=None, frames=None) -> None:
     ncomp = {"X": 0, "Y": 1, "Z": 2}.get(axis, 0)
     curve = component.GetCurve(anim_layer, axis, True)
     curve.KeyModifyBegin()
     time = fbx.FbxTime()
-    keys = enumerate(values, start_frame)
+    if frames is None:
+        keys = enumerate(values, start_frame)
+    else:
+        keys = ((start_frame + int(frame), values[int(frame)]) for frame in frames)
     if preroll is not None:
         keys = chain(((-1, preroll),), keys)
     for frame, val in keys:
@@ -198,7 +201,7 @@ def _nearest_xyz(angles, previous):
 
 def animate_rotation_from_rotmats(
     anim_layer, node, rot_mats: np.ndarray, frame_duration: float, axes: str = DEFAULT_EULER_AXES,
-    *, start_frame: int = 0, preroll=None,
+    *, start_frame: int = 0, preroll=None, frames=None,
 ) -> None:
     eulers = np.array([mat2euler_deg(m, axes) for m in rot_mats])
     reference = mat2euler_deg(preroll, axes) if preroll is not None else None
@@ -214,11 +217,11 @@ def animate_rotation_from_rotmats(
                 reference = reference[columns]
     for axis in ["X", "Y", "Z"]:
         animate_single_channel(anim_layer, node.LclRotation, axis, eulers, frame_duration, start_frame,
-                               preroll=reference)
+                               preroll=reference, frames=frames)
 
 
 def animate_translation(anim_layer, node, translations: np.ndarray, frame_duration: float,
-                        *, start_frame: int = 0, preroll=None) -> None:
+                        *, start_frame: int = 0, preroll=None, frames=None) -> None:
     translations = np.asarray(translations, dtype=np.float64)
     if translations.ndim == 1:
         if translations.shape[0] != 3:
@@ -231,7 +234,7 @@ def animate_translation(anim_layer, node, translations: np.ndarray, frame_durati
         raise ValueError(f"Translation must be 1D or 2D, got {translations.ndim}D")
     for axis in ["X", "Y", "Z"]:
         animate_single_channel(anim_layer, node.LclTranslation, axis, translations, frame_duration, start_frame,
-                               preroll=preroll)
+                               preroll=preroll, frames=frames)
 
 
 # Construction Helpers

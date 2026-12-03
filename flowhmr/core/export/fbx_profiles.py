@@ -342,7 +342,7 @@ def _source_rotations(rotations, parents, basis):
 
 
 def _animate_template(mgr, scene, nodes, bones, mappings, rest, source_world, bind_rotation, translations,
-                      outname, fps, start, *, file_version=None):
+                      outname, fps, start, *, file_version=None, sparse_keyframes=None):
     settings = scene.GetGlobalSettings()
     first, last = fbx.FbxTime(), fbx.FbxTime()
     first.SetSecondDouble(0.)
@@ -385,9 +385,15 @@ def _animate_template(mgr, scene, nodes, bones, mappings, rest, source_world, bi
                 raise ValueError(f"Unsupported moving pivot in the FBX template: {node.GetName()}")
         local_animated = np.swapaxes(parent_motion, -1, -2) @ animated[node_id]
         property_mats, axes = _property_rotation(node, local_rest, local_animated)
-        animate_rotation_from_rotmats(layer, node, property_mats, 1. / fps, axes=axes, start_frame=start)
+        frames = None
+        if sparse_keyframes is not None:
+            frames = sorted(set(sparse_keyframes["bone_keyframes"][lo]).union(
+                sparse_keyframes["bone_keyframes"][hi] if weight else ()))
+        animate_rotation_from_rotmats(layer, node, property_mats, 1. / fps, axes=axes, start_frame=start,
+                                      frames=frames)
     for name, local in translations.items():
-        animate_translation(layer, bones[name], local, 1. / fps, start_frame=start)
+        animate_translation(layer, bones[name], local, 1. / fps, start_frame=start,
+                            frames=sparse_keyframes["root_keyframes"] if sparse_keyframes is not None else None)
 
     ios = mgr.GetIOSettings()
     for flag in (fbx.EXP_FBX_MATERIAL, fbx.EXP_FBX_TEXTURE, fbx.EXP_FBX_EMBEDDED):
@@ -395,7 +401,8 @@ def _animate_template(mgr, scene, nodes, bones, mappings, rest, source_world, bi
     export_scene_atomic(mgr, scene, os.fspath(outname), file_version=file_version)
 
 
-def write_metahuman_animation(template_path, outname, rotations, trans, joints, parents, *, floor_offset, fps, start):
+def write_metahuman_animation(template_path, outname, rotations, trans, joints, parents, *, floor_offset, fps, start,
+                              sparse_keyframes=None):
     """Bake body motion to the supplied FBX's exact bone hierarchy and bind transforms."""
     _check_template_paths(template_path, outname)
     mgr = create_manager()
@@ -432,7 +439,7 @@ def write_metahuman_animation(template_path, outname, rotations, trans, joints, 
         translations = {name: _local_translation(bones[name], rest, scales, motion @ basis.T * units)
                         for name, motion in (("root", horizontal), ("pelvis", vertical))}
         _animate_template(mgr, scene, nodes, bones, mappings, rest, source_world, bind_rotation, translations,
-                          outname, fps, start)
+                          outname, fps, start, sparse_keyframes=sparse_keyframes)
     finally:
         mgr.Destroy()
 
@@ -467,7 +474,7 @@ def _mixamo_layout(scene, names, parents):
 
 
 def write_mixamo_animation(template_path, outname, rotations, trans, joints, parents, *, source_names,
-                           floor_offset, fps, start):
+                           floor_offset, fps, start, sparse_keyframes=None):
     """Keep the Mixamo character's static axes and bake one person onto that rig."""
     _check_template_paths(template_path, outname)
     names = tuple(name.casefold() for name in source_names)
@@ -518,6 +525,7 @@ def write_mixamo_animation(template_path, outname, rotations, trans, joints, par
         translations = {"hips": _local_translation(bones["hips"], rest, scales, delta @ basis.T * units)}
         # Use the FBX 7.4 container format of the original Mixamo sample.
         _animate_template(mgr, scene, nodes, bones, mappings, rest, _source_rotations(rotations, parents, basis),
-                          bind_rotation, translations, outname, fps, start, file_version="FBX201400")
+                          bind_rotation, translations, outname, fps, start, file_version="FBX201400",
+                          sparse_keyframes=sparse_keyframes)
     finally:
         mgr.Destroy()

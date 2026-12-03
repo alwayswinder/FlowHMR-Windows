@@ -6,13 +6,13 @@
 
 **[下载 Windows 便携版](https://github.com/xiaoerofficial021-collab/FlowHMR-Windows/releases/latest/download/FlowHMR-Windows.zip)** · [查看发布说明](https://github.com/xiaoerofficial021-collab/FlowHMR-Windows/releases/latest) · [FlowHMR 论文](https://arxiv.org/abs/2610.03691)
 
-## v0.3.9 更新
+## v0.4.1 更新
 
-- **便携版更新。** 从旧版顶栏打开「检查更新」，查看说明并下载安装。也可以手动导入官方便携 ZIP。
-- **当前角色 FBX。** 自定义 FBX 保存并应用重定向后，导出默认选择「当前角色 FBX」。保留角色的原骨架和校正后的动作，蒙皮可选。
-- **FlowHMR FBX（源动作）。** 导出列表标明「源动作」，用于导出源 SMPL-H 骨架和动作。
+- **逐骨骼关键帧精简。** 可按手臂、手腕+手指、躯干、下肢分别调整容差；时间轴通道支持缩放、平移和播放头同步，原始 `motion.npz` 不变。
+- **动画导出统一使用精简结果。** 源动作用于 FlowHMR、通用 Mixamo/Maya/MetaHuman 模板、通用 VMD 和 VRMA；当前角色重定向后的 FBX、PMX VMD 和 VRM GLB 使用目标精简缓存。没有对应精简结果时保持逐帧。
+- **目标角色预览与接触稳定。** 重定向后可对目标骨骼再次精简；根和双腿共用关键帧，并校验脚底世界坐标误差。目标缓存随角色或重定向参数变化而失效，需要重新精简。
 
-[完整更新说明](docs/release-windows.md) · [上一版 v0.3.8](docs/release-windows-v0.3.8.md)
+[完整更新说明](docs/release-windows.md) · [上一版 v0.3.9](docs/release-windows-v0.3.9.md)
 
 ## 最低配置与支持设备
 

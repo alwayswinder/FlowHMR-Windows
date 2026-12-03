@@ -1,4 +1,7 @@
 // Encode the PMX solver's authored (pre-append) pose, in the model's original bone names.
+import { TARGET_KEYFRAME_DEFAULTS, detectTargetSnapAnchors, reduceQuatPositionTrack, targetContactMask,
+  targetGroupForJoint } from "./target-keyframes.js";
+
 const UINT32_MAX = 0xffffffff;
 const HEADER_BYTES = 54;
 const BONE_BYTES = 111;
@@ -273,6 +276,111 @@ export async function encodePmxVmd({
   }
   onProgress?.(1);
   return bytes;
+}
+
+// Drop redundant authored VMD keys using the same grouped tolerances as the
+// target preview. VMD translations are PMX units, so root_tol_m is converted
+// with the asset's unitScale instead of being treated as metres directly.
+export async function sparsifyVmd(bytes, {
+  params = TARGET_KEYFRAME_DEFAULTS, sourceToTarget = [], trackBones = [], boneParents = [],
+  rootBoneIndex = -1, contacts = null, lowerFrames = null, unitScale = 1, signal,
+  explicitTrackFrames = null,
+} = {}) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < HEADER_BYTES + 16 ||
+      !VMD_SIGNATURE.every((value, index) => value === bytes[index])) {
+    fail("sparse", "Invalid VMD data.");
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const count = view.getUint32(50, true);
+  const boneEnd = HEADER_BYTES + count * BONE_BYTES;
+  if (boneEnd + 16 > bytes.length) fail("sparse", "VMD bone keys exceed the file size.");
+  const groups = new Map();
+  for (let index = 0; index < count; index++) {
+    const offset = HEADER_BYTES + index * BONE_BYTES;
+    const name = bytes.subarray(offset, offset + 15);
+    const key = Array.from(name).join(",");
+    let group = groups.get(key);
+    if (!group) {
+      group = { name, records: [] };
+      groups.set(key, group);
+    }
+    group.records.push({ offset, frame: view.getUint32(offset + 15, true) });
+  }
+  const lowerBones = new Set([rootBoneIndex]);
+  const addLower = (index) => {
+    for (let i = index; i >= 0 && !lowerBones.has(i); i = boneParents[i] ?? -1) lowerBones.add(i);
+    if (index >= 0) lowerBones.add(index);
+  };
+  [0, 1, 2, 4, 5, 7, 8, 10, 11].forEach((joint) => addLower(sourceToTarget[joint] ?? -1));
+  const tracks = [...groups.values()].map((group, index) => {
+    const source = group.records.slice().sort((a, b) => a.frame - b.frame);
+    const frames = source.length;
+    const rotations = new Float32Array(frames * 4), positions = new Float32Array(frames * 3);
+    for (let i = 0; i < frames; i++) {
+      const offset = source[i].offset;
+      positions[i * 3] = view.getFloat32(offset + 19, true);
+      positions[i * 3 + 1] = view.getFloat32(offset + 23, true);
+      positions[i * 3 + 2] = view.getFloat32(offset + 27, true);
+      rotations[i * 4] = -view.getFloat32(offset + 31, true);
+      rotations[i * 4 + 1] = -view.getFloat32(offset + 35, true);
+      rotations[i * 4 + 2] = view.getFloat32(offset + 39, true);
+      rotations[i * 4 + 3] = view.getFloat32(offset + 43, true);
+    }
+    const bone = trackBones[index] ?? -1;
+    const joint = sourceToTarget.indexOf(bone);
+    const lower = lowerBones.has(bone);
+    return { source, frames, rotations, positions, lower,
+      group: lower ? "lower" : targetGroupForJoint(joint) };
+  });
+  const anchors = [];
+  const maxFrames = tracks.reduce((n, track) => Math.max(n, track.frames), 0);
+  if (params.preserve_snap) {
+    const mask = targetContactMask(contacts, maxFrames);
+    for (let f = 1; f + 1 < maxFrames; f++) {
+      if (mask[f] !== mask[f - 1] || mask[f] !== mask[f + 1]) anchors.push(f);
+    }
+  }
+  const unit = Number.isFinite(unitScale) && unitScale > 0 ? unitScale : 1;
+  const positionTol = Math.max(params.root_tol_m, 1e-6) / unit;
+  for (const track of tracks) {
+    if (explicitTrackFrames) continue;
+    const rotationTolDeg = track.group === "hand" ? params.hand_tol_deg : track.group === "arm" ? params.arm_tol_deg
+      : track.group === "lower" ? params.lower_body_tol_deg : params.torso_tol_deg;
+    track.keys = reduceQuatPositionTrack(track.rotations, track.positions, track.frames, {
+      rotationTolDeg, positionTol, maxIters: params.max_iters,
+      anchors: track.lower ? anchors : params.preserve_snap ? detectTargetSnapAnchors(track.rotations, track.frames) : [],
+    });
+  }
+  let sharedLower = explicitTrackFrames ? [] : Array.isArray(lowerFrames) && lowerFrames.length ? [...new Set(lowerFrames)] : null;
+  if (!sharedLower) {
+    sharedLower = [...new Set(tracks.filter((track) => track.lower).flatMap((track) => track.keys))];
+  }
+  if (!explicitTrackFrames && params.preserve_snap) {
+    for (const track of tracks) if (track.lower) sharedLower.push(...detectTargetSnapAnchors(track.rotations, track.frames));
+  }
+  sharedLower = [...new Set(sharedLower)];
+  sharedLower.sort((a, b) => a - b);
+  const records = [];
+  for (const [trackIndex, track] of tracks.entries()) {
+    const keep = (explicitTrackFrames ? explicitTrackFrames[trackIndex] : track.lower ? sharedLower : track.keys)
+      ?.filter((frame) => frame < track.frames);
+    if (!keep?.length) fail("sparse", "A sparse track has no keys.");
+    for (const index of keep) records.push(track.source[index].offset);
+    abortIfNeeded(signal);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  records.sort((a, b) => (view.getUint32(a + 15, true) - view.getUint32(b + 15, true)) || a - b);
+  const suffix = bytes.subarray(boneEnd);
+  const output = new Uint8Array(HEADER_BYTES + records.length * BONE_BYTES + suffix.length);
+  output.set(bytes.subarray(0, HEADER_BYTES));
+  new DataView(output.buffer).setUint32(50, records.length, true);
+  let at = HEADER_BYTES;
+  for (const offset of records) {
+    output.set(bytes.subarray(offset, offset + BONE_BYTES), at);
+    at += BONE_BYTES;
+  }
+  output.set(suffix, at);
+  return output;
 }
 
 const CRC_TABLE = Uint32Array.from({ length: 256 }, (_, entry) => {

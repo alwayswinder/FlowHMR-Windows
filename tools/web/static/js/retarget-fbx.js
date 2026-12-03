@@ -6,7 +6,7 @@ import { scenePlacement } from "./frame-sample.js";
 // Use the preview's solver, then express its poses in the original FBX
 // hierarchy. The FBX writer can keep the original bind pose, names and axes.
 export async function bakeTargetFbx({asset, libraryId, motion, poseOffsets, offset, yaw,
-  sceneTrack = { offset, yaw }, sourceStart = 0}, signal, profile = asset.profile) {
+  sceneTrack = { offset, yaw }, sourceStart = 0, keyframeCache = null}, signal, profile = asset.profile) {
   const root = asset.clone();
   try {
     const rig = createFbxCharacterRetarget(root, asset, motion, {poseOffsets, libraryId});
@@ -108,7 +108,23 @@ export async function bakeTargetFbx({asset, libraryId, motion, poseOffsets, offs
       }
     }
     signal.throwIfAborted();
-    return {paths, samples};
+    let keyframeFrames = null;
+    if (keyframeCache) {
+      const root = keyframeCache.nodes[0];
+      const byPath = new Map(keyframeCache.nodes.map((node, index) => {
+        const parts = [];
+        for (let ancestor = node; ancestor && ancestor !== root; ancestor = ancestor.parent) {
+          if (ancestor.userData.fbxModel) parts.unshift(ancestor.userData.originalName ?? ancestor.name);
+        }
+        return [JSON.stringify(parts), index];
+      }));
+      keyframeFrames = paths.map((path) => {
+        const index = byPath.get(JSON.stringify(path));
+        if (index === undefined) throw appError("retarget.export_failed");
+        return keyframeCache.framesByNode[index];
+      });
+    }
+    return {paths, samples, keyframeFrames};
   } finally {
     asset.releaseClone(root);
   }
