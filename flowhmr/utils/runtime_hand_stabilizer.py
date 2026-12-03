@@ -9,6 +9,7 @@ import torch
 from scipy.spatial.transform import Rotation
 
 from flowhmr.core.math.geometry import rot6d_to_rotation_matrix
+from flowhmr.utils.runtime_hamer import checked_finger_rot6d
 from flowhmr.utils.hand_stabilizer import (
     compute_occlusion_confidence,
     scatter_and_smooth_hamer_pose,
@@ -159,7 +160,7 @@ def stabilize_final_fingers(output, hand_boxes_path, smpl_mesh, *, strength=15.0
             used = infer_mask[:, side] & np.asarray(sparse["valid"])[:, side]
             matrices = np.asarray(sparse["rotations"])[used, side]
             if not used.any():
-                hands_out.append(np.zeros((frames, 15, 3), np.float32))
+                hands_out.append(None)
                 weight_report.append(dict(side=side, inferred=0, median=0.0))
                 continue
             subset = Rotation.from_matrix(matrices.reshape(-1, 3, 3)).as_rotvec().reshape(-1, 15, 3)
@@ -169,7 +170,7 @@ def stabilize_final_fingers(output, hand_boxes_path, smpl_mesh, *, strength=15.0
         else:
             rot6d = output["rot6d"][0, :, 22 + side * 15:22 + side * 15 + 15]
             matrices = rot6d_to_rotation_matrix(rot6d).detach().cpu().numpy()
-            aa = Rotation.from_matrix(matrices).as_rotvec()
+            aa = Rotation.from_matrix(matrices.reshape(-1, 3, 3)).as_rotvec().reshape(frames, 15, 3)
             smoothed, weights = smooth_hamer_hand_pose(aa, hand["velocity"], **kwargs)
             inferred = frames
         hands_out.append(smoothed)
@@ -181,17 +182,19 @@ def stabilize_final_fingers(output, hand_boxes_path, smpl_mesh, *, strength=15.0
 
     result = dict(output)
     rot6d = output["rot6d"].clone()
-    for side in (0, 1):
-        matrices = Rotation.from_rotvec(hands_out[side].reshape(-1, 3)).as_matrix()
-        six = np.concatenate([matrices[..., 0], matrices[..., 1]], axis=-1).astype(np.float32)
-        six = six.reshape(frames, 15, 6)
+    for side, smoothed in enumerate(hands_out):
+        if smoothed is None:
+            continue
+        matrices = Rotation.from_rotvec(smoothed.reshape(-1, 3)).as_matrix()
+        matrices = torch.from_numpy(matrices.reshape(frames, 15, 3, 3))
         start = 22 + side * 15
-        rot6d[0, :, start:start + 15, :] = torch.from_numpy(six).to(rot6d.device)
+        rot6d[0, :, start:start + 15, :] = checked_finger_rot6d(matrices, rot6d)
     result["rot6d"] = rot6d
     result["body_rot6d"] = rot6d[:, :, 1:]
     result.pop("local_joints_positions", None)
     report = {"status": "applied", "strength": strength, "preset": preset,
               "frames": frames, "sparse": bool(sparse_ok),
+              "rotation_writeback_verified": True,
               "weights": weight_report, "seconds": round(time.monotonic() - started, 3)}
     print(f"  [hand-stabilizer] applied strength={strength:g} preset={preset} "
           f"sparse={sparse_ok}", flush=True)

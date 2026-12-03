@@ -86,6 +86,21 @@ def load_hand_boxes(path, frames):
     return None
 
 
+def checked_finger_rot6d(matrices, like):
+    """Encode rotations and verify them at the destination pose's precision."""
+    import torch
+
+    from flowhmr.core.math.geometry import rot6d_to_rotation_matrix, rotation_matrix_to_rot6d
+
+    expected = matrices.to(device=like.device, dtype=torch.float32)
+    encoded = rotation_matrix_to_rot6d(expected).to(like)
+    restored = rot6d_to_rotation_matrix(encoded.float())
+    tolerance = max(1e-5, 4 * torch.finfo(like.dtype).eps)
+    if not torch.allclose(restored, expected, atol=tolerance, rtol=0):
+        raise ValueError("HaMeR 手指旋转写回校验失败")
+    return encoded
+
+
 def merge_fingers(output, rotations, valid):
     """Overlay only the 15 local finger joints of each hand; keep both wrists."""
     import numpy as np
@@ -108,9 +123,8 @@ def merge_fingers(output, rotations, valid):
     result["rot6d"] = pose.clone()
     for side, offset in enumerate((22, 37)):
         mask = torch.from_numpy(valid[:, side]).to(device=pose.device)
-        # FlowHMR's 6D representation stores the first two matrix columns.
-        hand = rotations[valid[:, side], side, :, :, :2].reshape(-1, 15, 6)
-        result["rot6d"][0, mask, offset:offset + 15] = torch.from_numpy(hand).to(pose)
+        hand = torch.from_numpy(rotations[valid[:, side], side])
+        result["rot6d"][0, mask, offset:offset + 15] = checked_finger_rot6d(hand, pose)
     result["body_rot6d"] = result["rot6d"][:, :, 1:]
     result.pop("local_joints_positions", None)  # Derived from the old finger rotations.
     return result
@@ -198,6 +212,7 @@ def refine_fingers(video_path, hand_boxes_path, start_frame, output, *, device,
         result = merge_fingers(output, rotations, valid)
     report = {"frames": frames, "left": int(valid[:, 0].sum()), "right": int(valid[:, 1].sum()),
               "stride": stride, "sampled_left": int(sampled[:, 0].sum()), "sampled_right": int(sampled[:, 1].sum()),
+              "rotation_writeback_verified": True,
               "seconds": round(time.monotonic() - started, 2)}
     print(f"  [hamer] sampled L={report['sampled_left']}, R={report['sampled_right']}; "
           f"covered L={report['left']}/{frames}, R={report['right']}/{frames}; {report['seconds']:.2f}s")
