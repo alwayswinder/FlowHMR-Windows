@@ -8,7 +8,7 @@ import numpy as np
 import torch
 from scipy.spatial.transform import Rotation
 
-from flowhmr.core.math.geometry import rot6d_to_rotation_matrix
+from flowhmr.core.math.geometry import rot6d_to_rotation_matrix, rotation_matrix_to_rot6d
 from flowhmr.utils.hand_stabilizer import (
     compute_occlusion_confidence,
     scatter_and_smooth_hamer_pose,
@@ -68,7 +68,9 @@ def _hand_context(output, boxes, smpl_mesh, fps, settings):
         info = stabilize_hand_bboxes(
             _points(boxes[:, side]), np.eye(3, dtype=np.float32),
             img_wh=(width, height), fps=fps, min_box_size=1.0, det_blend_weight=0.0)
-        velocity = np.gradient(joints[:, wrist], axis=0) * fps
+        wrist_positions = joints[:, wrist]
+        velocity = (np.gradient(wrist_positions, axis=0) * fps
+                    if len(joints) > 1 else np.zeros_like(wrist_positions))
         hands.append(dict(info=info, velocity=velocity, wrist=wrist))
     if settings["use_occlusion"]:
         for side in (0, 1):
@@ -135,13 +137,15 @@ def stabilize_final_fingers(output, hand_boxes_path, smpl_mesh, *, strength=15.0
     if smpl_mesh is None:
         return output, {"status": "unavailable", "reason": "no SMPL-H model"}
     frames = output["rot6d"].shape[1]
+    if frames < 3:
+        return output, {"status": "unavailable", "reason": "too few frames to smooth"}
     boxes = _load_boxes(hand_boxes_path, frames)
     if boxes is None:
         return output, {"status": "unavailable", "reason": "missing/invalid hand boxes"}
     settings = PRESETS[preset]
     hands = _hand_context(output, boxes, smpl_mesh, fps, settings)
 
-    hands_out = []
+    rot6d = output["rot6d"].clone()
     weight_report = []
     sparse_ok = (infer_mask is not None and sparse is not None
                  and sparse.get("rotations") is not None and sparse.get("valid") is not None)
@@ -149,7 +153,7 @@ def stabilize_final_fingers(output, hand_boxes_path, smpl_mesh, *, strength=15.0
         infer_mask = np.asarray(infer_mask, bool)
         if infer_mask.shape != (frames, 2):
             raise ValueError("infer_mask shape does not match the motion")
-    for side in (0, 1):
+    for side, start in enumerate((22, 37)):
         hand = hands[side]
         kwargs = dict(lam=strength, v_low=0.35, sigma_v=0.85,
                       w_min=settings["w_min"], proj_span=hand["info"]["proj_span"],
@@ -157,22 +161,25 @@ def stabilize_final_fingers(output, hand_boxes_path, smpl_mesh, *, strength=15.0
                       irls_delta=settings["irls_delta"])
         if sparse_ok:
             used = infer_mask[:, side] & np.asarray(sparse["valid"])[:, side]
-            matrices = np.asarray(sparse["rotations"])[used, side]
-            if not used.any():
-                hands_out.append(np.zeros((frames, 15, 3), np.float32))
-                weight_report.append(dict(side=side, inferred=0, median=0.0))
+            inferred = int(used.sum())
+            if inferred < 2:
+                # The second-difference fit needs at least two observations.
+                # Keep the input pose (including any already merged HaMeR frame).
+                weight_report.append(dict(side=side, inferred=inferred, median=0.0))
                 continue
+            matrices = np.asarray(sparse["rotations"])[used, side]
             subset = Rotation.from_matrix(matrices.reshape(-1, 3, 3)).as_rotvec().reshape(-1, 15, 3)
             smoothed, weights = scatter_and_smooth_hamer_pose(
                 subset, used, hand["velocity"], **kwargs)
-            inferred = int(used.sum())
         else:
-            rot6d = output["rot6d"][0, :, 22 + side * 15:22 + side * 15 + 15]
-            matrices = rot6d_to_rotation_matrix(rot6d).detach().cpu().numpy()
-            aa = Rotation.from_matrix(matrices).as_rotvec()
+            matrices = rot6d_to_rotation_matrix(rot6d[0, :, start:start + 15]).detach().cpu().numpy()
+            aa = Rotation.from_matrix(matrices.reshape(-1, 3, 3)).as_rotvec().reshape(frames, 15, 3)
             smoothed, weights = smooth_hamer_hand_pose(aa, hand["velocity"], **kwargs)
             inferred = frames
-        hands_out.append(smoothed)
+        matrices = Rotation.from_rotvec(smoothed.reshape(-1, 3)).as_matrix().reshape(frames, 15, 3, 3)
+        # The smoother works with concatenated columns internally. The model
+        # expects them interleaved, as in the ordinary HaMeR merge path.
+        rot6d[0, :, start:start + 15] = rotation_matrix_to_rot6d(torch.from_numpy(matrices)).to(rot6d)
         valid_weights = np.asarray(weights)[weights > 0] if weights is not None else np.array([])
         weight_report.append(dict(side=side, inferred=inferred,
                                   min=float(valid_weights.min()) if valid_weights.size else 0.0,
@@ -180,13 +187,6 @@ def stabilize_final_fingers(output, hand_boxes_path, smpl_mesh, *, strength=15.0
                                   max=float(valid_weights.max()) if valid_weights.size else 0.0))
 
     result = dict(output)
-    rot6d = output["rot6d"].clone()
-    for side in (0, 1):
-        matrices = Rotation.from_rotvec(hands_out[side].reshape(-1, 3)).as_matrix()
-        six = np.concatenate([matrices[..., 0], matrices[..., 1]], axis=-1).astype(np.float32)
-        six = six.reshape(frames, 15, 6)
-        start = 22 + side * 15
-        rot6d[0, :, start:start + 15, :] = torch.from_numpy(six).to(rot6d.device)
     result["rot6d"] = rot6d
     result["body_rot6d"] = rot6d[:, :, 1:]
     result.pop("local_joints_positions", None)
