@@ -264,7 +264,7 @@ class VideoProcessor:
         duration: Optional[float] = None,
         force_fps: Optional[int] = 30,
     ) -> str:
-        """Transcode video to a cached mp4, trying multiple encoders."""
+        """Transcode to a cached mp4, retrying without audio if needed."""
         os.makedirs(backup_dir, exist_ok=True)
         base = osp.splitext(osp.basename(video_path))[0]
         fps_tag = f"_{force_fps}fps" if force_fps else ""
@@ -280,7 +280,7 @@ class VideoProcessor:
         # this file) never sees a half-written mp4.
         tmp_path = osp.join(backup_dir, f"{cache_base}.part.mp4")
 
-        def build_cmd(encoder_name: Optional[str]) -> List[str]:
+        def build_cmd(encoder_name: Optional[str], include_audio: bool) -> List[str]:
             cmd = [ffmpeg_exe, "-y", "-ss", str(start_time), "-i", video_path]
             if duration is not None:
                 cmd += ["-t", str(duration)]
@@ -296,8 +296,12 @@ class VideoProcessor:
                     cmd += ["-q:v", "5"]
             else:
                 cmd += ["-c:v", "copy"]
-            cmd += ["-map", "0:v:0", "-map", "0:a:0?", "-c:a", "aac", "-b:a", "128k",
-                    "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", tmp_path]
+            cmd += ["-map", "0:v:0"]
+            if include_audio:
+                cmd += ["-map", "0:a:0?", "-c:a", "aac", "-b:a", "128k"]
+            else:
+                cmd += ["-an"]
+            cmd += ["-avoid_negative_ts", "make_zero", "-movflags", "+faststart", tmp_path]
             return cmd
 
         if force_fps:
@@ -306,21 +310,24 @@ class VideoProcessor:
             candidate_encoders = [None]
 
         last_error = ""
-        for enc in candidate_encoders:
-            cmd = build_cmd(enc)
-            try:
-                subprocess.run(cmd, check=True, capture_output=True, text=True)
-                os.replace(tmp_path, backup_path)
-                print(f">>> video transcoding done (using {ffmpeg_exe}, "
-                      f"encoder: {enc if enc else 'copy'}): {backup_path}")
-                return backup_path
-            except subprocess.CalledProcessError as e:
-                err_msg = e.stderr.strip() if e.stderr else str(e)
-                last_error = err_msg
-                continue
-
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+        try:
+            for include_audio in (True, False):
+                if not include_audio:
+                    print(">>> transcoding with audio failed; retrying without audio")
+                for enc in candidate_encoders:
+                    try:
+                        subprocess.run(build_cmd(enc, include_audio), check=True, capture_output=True, text=True)
+                    except subprocess.CalledProcessError as error:
+                        last_error = error.stderr.strip() if error.stderr else str(error)
+                        continue
+                    os.replace(tmp_path, backup_path)
+                    audio_status = "" if include_audio else ", audio skipped"
+                    print(f">>> video transcoding done (using {ffmpeg_exe}, "
+                          f"encoder: {enc or 'copy'}{audio_status}): {backup_path}")
+                    return backup_path
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
         raise RuntimeError(
             f"FFmpeg transcoding FAILED (using {ffmpeg_exe}; "
             f"tried encoders: {candidate_encoders}): {last_error}")

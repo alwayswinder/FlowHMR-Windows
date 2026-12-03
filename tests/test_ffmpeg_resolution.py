@@ -4,6 +4,7 @@ import contextlib
 import io
 import os
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -73,6 +74,51 @@ class FindFfmpegTest(unittest.TestCase):
         with self.assertRaises(RuntimeError) as error:
             self.resolve()
         self.assertIn("ffmpeg not found", str(error.exception))
+
+
+class TranscodeTest(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def transcode(self, run, force_fps=30):
+        with patch.object(video, "find_ffmpeg", return_value="ffmpeg"), patch.object(video.subprocess, "run", run):
+            return Path(video.VideoProcessor.transcode("input.mov", str(self.root), force_fps=force_fps))
+
+    def test_unsupported_audio_retries_without_audio(self):
+        commands = []
+
+        def run(command, **kwargs):
+            commands.append(command)
+            if "-an" not in command:
+                raise subprocess.CalledProcessError(1, command, stderr="no decoder found for: apple_apac")
+            Path(command[-1]).write_bytes(b"video only")
+
+        result = self.transcode(run)
+
+        self.assertEqual(result.read_bytes(), b"video only")
+        self.assertTrue(all("0:a:0?" in cmd for cmd in commands[:-1]))
+        self.assertIn("0:v:0", commands[-1])
+        self.assertNotIn("-c:a", commands[-1])
+        self.assertEqual(list(self.root.iterdir()), [result])
+
+    def test_supported_audio_uses_existing_mapping(self):
+        def run(command, **kwargs):
+            self.assertIn("0:a:0?", command)
+            self.assertNotIn("-an", command)
+            Path(command[-1]).write_bytes(b"video with audio")
+
+        self.assertEqual(self.transcode(run).read_bytes(), b"video with audio")
+
+    def test_failed_retry_removes_partial_output(self):
+        def run(command, **kwargs):
+            Path(command[-1]).write_bytes(b"partial")
+            raise subprocess.CalledProcessError(1, command, stderr="video failure")
+
+        with self.assertRaisesRegex(RuntimeError, "video failure"):
+            self.transcode(run, force_fps=None)
+        self.assertEqual(list(self.root.iterdir()), [])
 
 
 if __name__ == "__main__":
