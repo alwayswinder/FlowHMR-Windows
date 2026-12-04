@@ -111,6 +111,62 @@ function palmBasis(points, wrist, index, middle, pinky) {
   ));
 }
 
+function fingerFrame(direction, palm) {
+  if (!direction || direction.lengthSq() < EPSILON) return null;
+  const along = direction.normalize();
+  const normal = new Vector3(0, 0, 1).applyQuaternion(palm);
+  normal.addScaledVector(along, -normal.dot(along));
+  if (normal.lengthSq() < 1e-4) {
+    // A thumb can point nearly along the palm normal in the bind pose.
+    normal.set(1, 0, 0).applyQuaternion(palm);
+    normal.addScaledVector(along, -normal.dot(along));
+  }
+  normal.normalize();
+  const across = new Vector3().crossVectors(along, normal).normalize();
+  return new Quaternion().setFromRotationMatrix(new Matrix4().makeBasis(across, along, normal));
+}
+
+function fingerBindOffsets(source, bindPosition, bindRotation, meshRotation, bones, map) {
+  const offsets = new Array(JOINTS);
+  for (let side = 0; side < 2; side++) {
+    const start = 22 + side * 15;
+    const landmarks = [20 + side, start, start + 3, start + 6];
+    const sourcePalm = palmBasis(source, ...landmarks);
+    const targetPalm = palmBasis(bindPosition, ...landmarks.map((joint) => map[joint]));
+    if (!sourcePalm || !targetPalm) continue;
+    for (let joint = start; joint < start + 15; joint++) {
+      const index = map[joint];
+      if (index < 0) continue;
+      const segment = (joint - start) % 3;
+      const sourceDirection = segment === 2 ? source[joint].clone().sub(source[joint - 1])
+        : source[joint + 1].clone().sub(source[joint]);
+      const bind = bindPosition[index];
+      const pmx = bones[index].pmx;
+      let targetDirection = null;
+      if (segment !== 2 && map[joint + 1] >= 0) {
+        targetDirection = bindPosition[map[joint + 1]].clone().sub(bind);
+      } else if (pmx?.connectIndex >= 0 && bones[pmx.connectIndex]?.parent === index) {
+        targetDirection = bindPosition[pmx.connectIndex].clone().sub(bind);
+      } else if (pmx?.offsetPosition) {
+        // PMX tail offsets are still left-handed in the loader's rest data.
+        const [x, y, z] = pmx.offsetPosition;
+        targetDirection = new Vector3(x, y, -z).applyQuaternion(meshRotation);
+      }
+      if ((!targetDirection || targetDirection.lengthSq() < EPSILON) && segment > 0 && map[joint - 1] >= 0) {
+        targetDirection = bind.clone().sub(bindPosition[map[joint - 1]]);
+      }
+      const from = fingerFrame(targetDirection, targetPalm);
+      const to = fingerFrame(sourceDirection, sourcePalm);
+      if (from && to) {
+        // Map target bind-local axes to the SMPL-H rest-local axes.
+        const basis = to.multiply(from.invert()).multiply(bindRotation[index]).normalize();
+        offsets[joint] = { basis, inverse: basis.clone().invert() };
+      }
+    }
+  }
+  return offsets;
+}
+
 function nextSpineJoint(map, joint) {
   if (joint === 3 && map[6] >= 0) return 6;
   if (joint < 9 && map[9] >= 0) return 9;
@@ -457,6 +513,8 @@ export function createPmxRetarget(mesh, rest, motion, { poseOffsets = null, inde
   const originalRotation = bones.map((b) => quaternion(b.worldQuaternion));
   const bindPosition = originalRest.map((p) => p.clone().sub(meshPosition).applyQuaternion(align).add(meshPosition));
   const bindRotation = originalRotation.map((q) => align.clone().multiply(q).normalize());
+  const fingerOffsets = fingerBindOffsets(source, bindPosition, bindRotation, meshRotation, bones, map);
+  const sourceFingerParent = new Quaternion();
   const restLocal = bones.map((b) => quaternion(b.quaternion));
   const invRestLocal = restLocal.map((q) => q.clone().invert());
   const localPosition = bones.map((b) => vector(b.position));
@@ -695,8 +753,17 @@ export function createPmxRetarget(mesh, rest, motion, { poseOffsets = null, inde
       }
       if (j >= 0) {
         const worldOverride = overrides?.get(i);
+        const finger = fingerOffsets[j];
         if (worldOverride) {
           q.copy(parentRotation).invert().multiply(worldOverride).normalize();
+        } else if (finger) {
+          // SMPL-H uses world-oriented bind axes. Cancel its posed parent
+          // before changing basis, then let the target parent drive the chain.
+          const sourceParent = motion.parents[j];
+          sourceFingerParent.fromArray(quaternions, rotations + sourceParent * 4).normalize().invert();
+          sourceRotation.fromArray(quaternions, rotations + j * 4).normalize();
+          q.copy(restLocal[i]).multiply(finger.inverse).multiply(sourceFingerParent)
+            .multiply(sourceRotation).multiply(finger.basis).normalize();
         } else {
           sourceRotation.fromArray(quaternions, rotations + j * 4).normalize();
           const span = spineSpans.get(i);

@@ -78,7 +78,32 @@ def checksum(path):
     return digest.hexdigest()
 
 
-def copy_runtime(target, prerequisites, *, bundle_cuda=False):
+def verify_runtime(target):
+    """Fail the build unless the portable interpreter can load the bundled components."""
+    probe = """
+from pathlib import Path
+import sys
+import fbx
+import pydantic
+import pywintypes
+from mcp.server.fastmcp import FastMCP
+from rgbmocap_correction.correction import backend, fk
+from rgbmocap_correction.flow_correction import SoleGeometry
+
+site = Path(sys.prefix) / 'Lib/site-packages'
+native = backend()
+if native.rgb_mocap_anatomical_version != 1:
+    raise RuntimeError('Incompatible native contact correction component')
+if not all(Path(path).resolve().is_relative_to(site.resolve())
+           for path in (native.__file__, fk.__code__.co_filename,
+                        SoleGeometry.__init__.__code__.co_filename, fbx.__file__)):
+    raise RuntimeError('Release components must load from the portable runtime')
+"""
+    subprocess.run((str(target / "python.exe"), "-I", "-B", "-c", probe),
+                   check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+def copy_runtime(target, prerequisites, *, bundle_cuda=False, correction_extension=None):
     try:
         mcp_version = version("mcp")
     except PackageNotFoundError:
@@ -127,6 +152,14 @@ def copy_runtime(target, prerequisites, *, bundle_cuda=False):
     shutil.copytree(base, target, ignore=base_ignore)
     target_site = target / "Lib/site-packages"
     shutil.copytree(site, target_site, ignore=site_ignore)
+    if correction_extension is not None:
+        native_package = target_site / "motion_correction"
+        shutil.copytree(ROOT / "third_party/KimodoMotionCorrection/python/motion_correction", native_package,
+                        dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copy2(correction_extension, native_package / correction_extension.name)
+        shutil.copytree(ROOT / "third_party/RGBMocapCorrection/rgbmocap_correction",
+                        target_site / "rgbmocap_correction", dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("__pycache__"))
     adapt_winforms(target_site)
     stage_dotnet_runtime(target / "dotnet", prerequisites)
     (target_site / "fbx.pyd").write_bytes(fbx_binding)
@@ -142,9 +175,7 @@ def copy_runtime(target, prerequisites, *, bundle_cuda=False):
     gpu_info = (f"PyTorch {version('torch')}\nTorchVision {version('torchvision')}\n" if bundle_cuda
                 else "PyTorch and TorchVision are installed on demand from the Runtime Environment page.\n")
     (target / "BUILD-INFO.txt").write_text(f"CPython {sys.version.split()[0]} x64\n" + gpu_info, encoding="ascii")
-    subprocess.run((str(target / "python.exe"), "-I", "-c",
-                    "from mcp.server.fastmcp import FastMCP; import pydantic, pywintypes"),
-                   check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+    verify_runtime(target)
 
 
 def copy_dinov3(destination, source):
@@ -168,7 +199,8 @@ def copy_dinov3(destination, source):
                         .replace(original, replacement), encoding="utf-8")
 
 
-def stage_release(destination, prerequisites, dinov3_source, *, bundle_cuda=False, version=None):
+def stage_release(destination, prerequisites, dinov3_source, *, bundle_cuda=False, version=None,
+                  correction_extension=None):
     if version is not None:
         release_version(version)
     files = source_files()
@@ -190,7 +222,8 @@ def stage_release(destination, prerequisites, dinov3_source, *, bundle_cuda=Fals
         raise RuntimeError("Install the pinned HaMeR code before building the portable bundle.")
     shutil.copytree(ROOT / "third_party/hamer_inference", destination / "third_party/hamer_inference",
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    copy_runtime(destination / "runtime", prerequisites, bundle_cuda=bundle_cuda)
+    copy_runtime(destination / "runtime", prerequisites, bundle_cuda=bundle_cuda,
+                 correction_extension=correction_extension)
     if version is not None and not bundle_cuda:
         (destination / VERSION_FILE).write_text(version + "\n", encoding="ascii")
     subprocess.run(("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
@@ -223,6 +256,7 @@ def build_source_assets(output):
 
 
 def pack_release(stage, output, ffmpeg_source):
+    verify_runtime(stage / "runtime")
     if checksum(ffmpeg_source) != FFMPEG_SOURCE_SHA256:
         raise ValueError("The pinned FFmpeg source archive SHA-256 did not match.")
     output.mkdir(parents=True, exist_ok=False)
@@ -290,6 +324,8 @@ def main():
     stage.add_argument("--prerequisites", type=Path, required=True)
     stage.add_argument("--dinov3-source", type=Path, required=True)
     stage.add_argument("--bundle-cuda", action="store_true", help="include the current cu128 environment for an offline bundle")
+    stage.add_argument("--correction-extension", type=Path,
+                       help="trusted locally built x64 CPython 3.10 correction extension")
     stage.add_argument("--version", help="Windows release version (X.Y.Z) for the online portable updater")
     pack = sub.add_parser("pack")
     pack.add_argument("stage", type=Path)
@@ -298,8 +334,13 @@ def main():
     args = parser.parse_args()
     sys.path.insert(0, str(ROOT))
     if args.action == "stage":
+        correction = args.correction_extension
+        if correction is not None:
+            correction = correction.resolve()
+            if correction.name != "_motion_correction.cp310-win_amd64.pyd" or not correction.is_file():
+                parser.error("--correction-extension requires _motion_correction.cp310-win_amd64.pyd")
         stage_release(args.destination.resolve(), args.prerequisites.resolve(), args.dinov3_source.resolve(),
-                      bundle_cuda=args.bundle_cuda, version=args.version)
+                      bundle_cuda=args.bundle_cuda, version=args.version, correction_extension=correction)
     else:
         pack_release(args.stage.resolve(), args.output.resolve(), args.ffmpeg_source.resolve())
 
