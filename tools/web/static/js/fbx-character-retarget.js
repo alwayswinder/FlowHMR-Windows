@@ -4,6 +4,7 @@ import { assertRetargetProfile, CHAINS, customJointEdits, measureProportions, no
 import { suggestBodyAliases } from "./retarget-hand-names.js";
 import { appError } from "./i18n.js";
 import { characterHeightScale } from "./paired-camera.js";
+import { STANDING_JOINTS, standingPosePlayer } from "./standing-pose.js";
 
 const JOINTS = 52;
 const UP = new Vector3(0, 1, 0);
@@ -697,7 +698,12 @@ export function createFbxCharacterRetarget(root, asset, motion, { poseOffsets = 
     }
   }
 
-  let lastFrame = -1;
+  let lastFrame = -1, applyStanding = null;
+  const standingBones = STANDING_JOINTS.map(slot);
+  function setStandingPose(correction) {
+    applyStanding = standingPosePlayer(root, standingBones, correction);
+    lastFrame = -1;
+  }
   function setPoseOffsets(settings) {
     const pose = poseSettings(settings);
     edits.set(pose);
@@ -707,6 +713,7 @@ export function createFbxCharacterRetarget(root, asset, motion, { poseOffsets = 
       pose.ikMode = activeIk ? "ik" : "fk";
     }
     lastFrame = -1;
+    applyStanding = null;
     return pose;
   }
   function apply(frame) {
@@ -777,11 +784,13 @@ export function createFbxCharacterRetarget(root, asset, motion, { poseOffsets = 
         node.updateWorldMatrix(false, true);
       }
     }
+    applyStanding?.(frame);
     primary.updateConstraints?.();
     lastFrame = frame;
     return true;
   }
-  return { apply, setPoseOffsets, editableCorrections, mirrorRotation: edits.mirrorRotation, matched: map.filter((i) => i >= 0).length,
+  return { apply, setPoseOffsets, setStandingPose, standingBones, editableCorrections,
+    mirrorRotation: edits.mirrorRotation, matched: map.filter((i) => i >= 0).length,
     sourceToTarget: Array.from(map), support, proportions, nativeIkAvailable:!!explicitControllers.length,
     rootMotionScale:proportions?.strideRatio,
     cameraRig: cameraScale && { scale: cameraScale, pelvis: pelvis.node },

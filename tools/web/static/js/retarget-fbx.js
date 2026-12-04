@@ -2,11 +2,13 @@ import { Matrix4, Quaternion, Vector3 } from "three";
 import { createFbxCharacterRetarget } from "./fbx-character-retarget.js";
 import { appError } from "./i18n.js";
 import { scenePlacement } from "./frame-sample.js";
+import { STANDING_JOINTS } from "./standing-pose.js";
 
 // Use the preview's solver, then express its poses in the original FBX
 // hierarchy. The FBX writer can keep the original bind pose, names and axes.
 export async function bakeTargetFbx({asset, libraryId, motion, poseOffsets, offset, yaw,
-  sceneTrack = { offset, yaw }, sourceStart = 0, keyframeCache = null}, signal, profile = asset.profile) {
+  sceneTrack = { offset, yaw }, sourceStart = 0, keyframeCache = null, standingCorrection = null},
+  signal, profile = asset.profile, standing = false) {
   const root = asset.clone();
   try {
     const rig = createFbxCharacterRetarget(root, asset, motion, {poseOffsets, libraryId});
@@ -50,6 +52,18 @@ export async function bakeTargetFbx({asset, libraryId, motion, poseOffsets, offs
       node, path:path(node), inverseBindParent:tracked.has(node.parent) ? null : node.parent.matrixWorld.clone().invert(),
     }));
     const paths = tracks.map((track) => track.path);
+    let standingBones = null;
+    if (standing && standingCorrection) {
+      rig.setStandingPose(standingCorrection);
+    } else if (standing) {
+      const trackIndices = new Map(tracks.map(({node}, i) => [node, i]));
+      // Pelvis, spine, neck, head, then upper leg, knee and foot for each side.
+      standingBones = STANDING_JOINTS
+        .map(joint => trackIndices.get(bones[rig.sourceToTarget[joint]]) ?? null);
+      if (standingBones.some((index, joint) => joint !== 2 && index === null)) {
+        throw appError("server.standing_pose_mapping");
+      }
+    }
     const seen = new Set();
     for (const value of paths) {
       const key = JSON.stringify(value);
@@ -118,13 +132,18 @@ export async function bakeTargetFbx({asset, libraryId, motion, poseOffsets, offs
         }
         return [JSON.stringify(parts), index];
       }));
-      keyframeFrames = paths.map((path) => {
+      const dense = new Set();
+      if (standing && standingCorrection) for (const i of standingCorrection.tracks) {
+        for (let node = rig.standingBones[i].node; node && tracked.has(node); node = node.parent) dense.add(node);
+      }
+      keyframeFrames = paths.map((path, track) => {
+        if (dense.has(tracks[track].node)) return Array.from({length:motion.frames}, (_, i) => i);
         const index = byPath.get(JSON.stringify(path));
         if (index === undefined) throw appError("retarget.export_failed");
         return keyframeCache.framesByNode[index];
       });
     }
-    return {paths, samples, keyframeFrames};
+    return {paths, samples, keyframeFrames, standingBones};
   } finally {
     asset.releaseClone(root);
   }

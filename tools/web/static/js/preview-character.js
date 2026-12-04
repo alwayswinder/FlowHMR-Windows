@@ -245,6 +245,8 @@ export function initPreviewCharacter(getActors, onChange, onRestoreError) {
   }
   function dispose(entry) {
     if (!entry) return;
+    clearTimeout(entry.standingTimer);
+    entry.standingRequest?.abort();
     entry.asset.releaseClone(entry.mesh);
     release(entry.asset);
   }
@@ -301,6 +303,9 @@ export function initPreviewCharacter(getActors, onChange, onRestoreError) {
       mesh.traverse((o)=>{ if(o.isMesh)o.castShadow=o.receiveShadow=true; });
       const entry={actor,asset,mesh,rig,motion,libraryId:id,poseOffsets:null};
       applyPose(entry,offsets);
+      if (asset.kind === "fbx" && asset.profile === "metahuman") {
+        await updateStandingPose(entry, solver, mesh, signal);
+      }
       return entry;
     } catch (cause) {
       if(mesh)asset.releaseClone(mesh);
@@ -395,9 +400,48 @@ export function initPreviewCharacter(getActors, onChange, onRestoreError) {
   }
   function applyPose(entry, offsets) {
     entry.poseOffsets = entry.rig.setPoseOffsets(offsets);
+    entry.standingCorrection = null;
+  }
+  async function updateStandingPose(entry, solver, mesh, signal) {
+    try {
+      const { prepareStandingPose } = await import("./standing-pose.js");
+      const correction = await prepareStandingPose(solver, mesh, entry.actor.id, entry.motion.frames, signal);
+      signal.throwIfAborted();
+      entry.standingCorrection = correction;
+      entry.rig.setStandingPose(correction);
+    } catch (cause) {
+      signal.throwIfAborted();
+      console.warn("Could not correct the MetaHuman standing pose", cause);
+    }
+  }
+  function refreshStandingPose(entry) {
+    if (entry.asset.kind !== "fbx" || entry.asset.profile !== "metahuman") return;
+    clearTimeout(entry.standingTimer);
+    entry.standingRequest?.abort();
+    entry.standingTimer = setTimeout(async () => {
+      const request = entry.standingRequest = new AbortController();
+      const asset = retain(entry.asset);
+      let mesh;
+      try {
+        const { createFbxCharacterRetarget } = await import("./fbx-character-retarget.js");
+        request.signal.throwIfAborted();
+        mesh = asset.clone();
+        const solver = createFbxCharacterRetarget(mesh, asset, entry.motion,
+          {poseOffsets:entry.poseOffsets, libraryId:entry.libraryId});
+        await updateStandingPose(entry, solver, mesh, request.signal);
+        if (entry.actor.character === entry) notifyChange();
+      } catch (cause) {
+        if (!request.signal.aborted) console.warn("Could not refresh the MetaHuman standing pose", cause);
+      } finally {
+        if (mesh) asset.releaseClone(mesh);
+        release(asset);
+        if (entry.standingRequest === request) entry.standingRequest = null;
+      }
+    }, 150);
   }
   function editPose(entry, offsets) {
     applyPose(entry, offsets);
+    refreshStandingPose(entry);
     const { actor, libraryId, poseOffsets } = entry;
     const key = libraryId ? editKey(actor, libraryId) : temporaryKey(entry);
     const record = storedPose(poseOffsets);
@@ -447,6 +491,7 @@ export function initPreviewCharacter(getActors, onChange, onRestoreError) {
         } else if (actor.character?.libraryId === saved.id &&
                    JSON.stringify(actor.character.poseOffsets?.retarget) === JSON.stringify(saved.offsets?.retarget)) {
           applyPose(actor.character, saved.offsets);
+          refreshStandingPose(actor.character);
           notifyChange();
         } else {
           const item = catalog.models.find((model) => model.id === saved.id);
@@ -783,6 +828,7 @@ export function initPreviewCharacter(getActors, onChange, onRestoreError) {
         lifetime.throwIfAborted();
         if (trial && actor.character===trial && trialBinding===signature(offsets.retarget)) {
           applyPose(trial,offsets);
+          refreshStandingPose(trial);
           onChange(actor);
           return true;
         }

@@ -349,6 +349,7 @@ export async function bakeTargetMotion(entry, { isCurrent = () => true, onProgre
     solver = isPmx ? module.createPmxRetarget(sampleRoot, entry.asset.rest, entry.motion, { poseOffsets: entry.poseOffsets })
       : module.createFbxCharacterRetarget(sampleRoot, entry.asset, entry.motion,
         { poseOffsets: entry.poseOffsets, libraryId: entry.libraryId });
+    if (entry.standingCorrection) solver.setStandingPose(entry.standingCorrection);
     const sampleNodes = collectNodes(sampleRoot), nodes = collectNodes(entry.mesh);
     if (sampleNodes.length !== nodes.length) throw new Error("Target clone hierarchy mismatch");
     const frames = entry.motion.frames;

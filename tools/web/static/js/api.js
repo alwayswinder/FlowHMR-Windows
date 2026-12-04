@@ -86,6 +86,18 @@ export async function getCharacterMotion(id, signal) {
     quaternions: data.subarray(jointsEnd, rotationsEnd), contacts: data.subarray(rotationsEnd, contactEnd),
     soles: meta.hasSoles ? data.subarray(contactEnd) : null };
 }
+export async function getStandingPose(id, samples, frames, hasNeck, signal) {
+  const response = await request(`/api/jobs/${encodeURIComponent(id)}/standing-preview?neck=${Number(hasNeck)}`, {
+    method: "POST", body: samples, signal,
+  });
+  const tracks = JSON.parse(response.headers.get("X-FlowHMR-Standing-Tracks"));
+  const values = new Float32Array(await response.arrayBuffer());
+  if (!Array.isArray(tracks) || tracks.some(i => !Number.isInteger(i) || i < 0 || i >= 10)
+      || values.length !== frames * (1 + tracks.length * 4)) {
+    throw appError("server.standing_pose_mapping");
+  }
+  return { tracks, values };
+}
 export function characterResourceUrl(ticket, texture) {
   const base = `/api/character-resource/${encodeURIComponent(ticket)}`;
   return texture == null ? base : `${base}?${new URLSearchParams({ texture })}`;
@@ -201,7 +213,7 @@ export const motionUrl = (id, format, people = [], sparse = false) => {
   for (const person of people) query.append("person", String(person));
   return `/api/jobs/${id}/${format}${query.size ? `?${query}` : ""}`;
 };
-export async function exportTargetFbx(id, people, profile, actor, { paths, samples, keyframeFrames }, withSkin, signal) {
+export async function exportTargetFbx(id, people, profile, actor, { paths, samples, keyframeFrames, standingBones }, withSkin, signal) {
   const body = new FormData();
   if (actor.libraryId) body.append("character", actor.libraryId);
   else {
@@ -212,6 +224,10 @@ export async function exportTargetFbx(id, people, profile, actor, { paths, sampl
   body.append("samples", new Blob([samples], { type:"application/octet-stream" }));
   if (keyframeFrames) body.append("keyframe_frames", JSON.stringify(keyframeFrames));
   const query = new URLSearchParams({ profile, mesh:withSkin ? "1" : "0" });
+  if (standingBones) {
+    query.set("standing_pose", "1");
+    body.append("standing_bones", JSON.stringify(standingBones));
+  }
   for (const person of people) query.append("person", String(person));
   const response = await request(`/api/jobs/${id}/target-fbx?${query}`, { method: "POST", body, signal });
   const filename = downloadFilename(response, `${profile}.fbx`);

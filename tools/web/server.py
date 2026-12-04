@@ -2806,6 +2806,39 @@ def api_fbx(job_id):
     return send_file(path, mimetype="application/octet-stream", as_attachment=True, download_name=name, conditional=True)
 
 
+@app.post("/api/jobs/<job_id>/standing-preview")
+def api_standing_preview(job_id):
+    if not local_model_request():
+        abort(403)
+    job = get_job(job_id)
+    if job["status"] != "done":
+        abort(404)
+    try:
+        with np.load(os.path.join(job_dir(job_id), "motion.npz"), allow_pickle=False) as motion:
+            frames = len(motion["trans"])
+            fps = float(motion.get("mocap_framerate", 30))
+            valid = motion.get("valid_frames")
+        width = 10 * 7 * 4
+        size = (frames + 1) * width
+        request.max_content_length = min(size, 16 << 20)
+        data = request.get_data(cache=False)
+        if frames < 1 or not 0 < fps <= 240 or len(data) != size:
+            raise ValueError("Invalid standing preview frame count")
+        samples = np.frombuffer(data, dtype="<f4").reshape(frames + 1, 10, 7).astype(np.float64)
+        if (not np.isfinite(samples).all() or
+                not np.allclose(np.linalg.norm(samples[..., 3:], axis=-1), 1, atol=1e-3)):
+            raise ValueError("Invalid standing preview transforms")
+        from flowhmr.core.export.standing_pose import preview_standing_pose
+
+        tracks, correction = preview_standing_pose(samples, fps, request.args.get("neck") == "1", valid)
+    except (OSError, ValueError, KeyError, RuntimeError, BadZipFile) as error:
+        app.logger.warning("Standing preview failed for job %s: %s", job_id, error)
+        return api_error("standing_pose_mapping", "无法修正当前角色的站姿。", 422)
+    response = app.response_class(correction.tobytes(), mimetype="application/octet-stream")
+    response.headers["X-FlowHMR-Standing-Tracks"] = json.dumps(tracks)
+    return response
+
+
 @app.post("/api/jobs/<job_id>/target-fbx")
 def api_target_fbx(job_id):
     if not local_model_request():
@@ -2815,6 +2848,9 @@ def api_target_fbx(job_id):
         abort(404)
     profile = request.args.get("profile")
     mode = request.args.get("mesh", "0")
+    standing = request.args.get("standing_pose", "0")
+    if standing not in ("0", "1") or (standing == "1" and profile != "retarget_fbx"):
+        return api_error("standing_pose_options", "此格式不支持所选的站姿修正选项。", 400)
     if profile not in ("mixamo", "metahuman", "retarget_fbx") or mode not in ("0", "1") or (mode == "1" and profile == "metahuman"):
         return api_error("fbx_profile", "请选择有效的 FBX 骨架预设。", 400)
     request.max_content_length = MAX_MODEL_BYTES + (64 << 20) + (1 << 20)
@@ -2838,6 +2874,7 @@ def api_target_fbx(job_id):
             person = chosen[0] if chosen else None
             frames = len(data[f"trans_{person['person']}"] if person else data["trans"])
             start = person["start"] if person else 0
+            valid_frames = data.get(f"valid_frames_{person['person']}" if person else "valid_frames") if standing == "1" else None
         if not math.isfinite(fps) or not 0 < fps <= 240 or frames < 1:
             raise ValueError("Invalid motion timeline")
         tracks, samples = request.files.get("tracks"), request.files.get("samples")
@@ -2862,6 +2899,11 @@ def api_target_fbx(job_id):
         if (not np.isfinite(values).all() or
                 not np.allclose(np.linalg.norm(values[..., 3:7], axis=-1), 1, atol=1e-3)):
             raise ValueError("The baked FBX contains invalid transforms")
+        standing_bones = None
+        if standing == "1":
+            standing_bones = json.loads(request.form.get("standing_bones", "null"))
+            if not isinstance(standing_bones, list) or len(standing_bones) != 10:
+                return api_error("standing_pose_mapping", "站姿修正需要映射骨盆、脊柱、头和双腿。", 422)
         keyframe_frames = None
         if request.form.get("keyframe_frames"):
             keyframe_frames = json.loads(request.form["keyframe_frames"])
@@ -2903,7 +2945,8 @@ def api_target_fbx(job_id):
                     raise ValueError("The applied FBX file is empty")
             output = Path(scratch) / "motion.fbx"
             write_target_fbx(target, output, paths, values, fps, start, profile, with_skin=mode == "1",
-                             keyframe_frames=keyframe_frames)
+                             keyframe_frames=keyframe_frames, standing_bones=standing_bones,
+                             valid_frames=valid_frames)
             result = tempfile.TemporaryFile(mode="w+b")
             with output.open("rb") as stream:
                 shutil.copyfileobj(stream, result)

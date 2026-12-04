@@ -95,7 +95,7 @@ def _write_trs(layer, node, samples, duration, start, frames=None):
 
 
 def write_target_fbx(source, output, paths, values, fps, start, profile, *, with_skin=False,
-                     keyframe_frames=None):
+                     keyframe_frames=None, standing_bones=None, valid_frames=None):
     mgr = create_manager()
     try:
         scene = _import_template(mgr, source, with_skin=with_skin)
@@ -115,6 +115,12 @@ def write_target_fbx(source, output, paths, values, fps, start, profile, *, with
                 retained.update({_id(node): node for node in scene_nodes[1:]
                                  if _is_bone(node) or _id(node) in skin_joints})
             _retain_body(scene, scene_nodes, retained)
+        if standing_bones is not None:
+            from .standing_pose import correct_standing_pose
+
+            values, dense = correct_standing_pose(scene, nodes, paths, values, standing_bones, fps, valid_frames)
+            if keyframe_frames is not None:
+                keyframe_frames = [None if i in dense else frames for i, frames in enumerate(keyframe_frames)]
         # Local evaluation with no time argument uses the original authored pose.
         first, last = fbx.FbxTime(), fbx.FbxTime()
         last.SetSecondDouble((start + values.shape[1] - 1) / fps)

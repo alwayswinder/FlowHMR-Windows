@@ -34,6 +34,11 @@ export function interpolateRig(rig, root, frames) {
   return {
     ...rig,
     get vmd() { return rig.vmd; },
+    setStandingPose(correction) {
+      lower = upper = -1;
+      mixed = false;
+      rig.setStandingPose(correction);
+    },
     setPoseOffsets(settings) {
       lower = upper = -1;
       mixed = false;

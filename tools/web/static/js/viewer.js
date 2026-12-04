@@ -837,7 +837,8 @@ export function initViewer(preview) {
 
   function activateTargetKeyframes(actor) {
     const cache = targetKeyframeCache;
-    if (!cache || cache.actorId !== actor.id || cache.asset !== actor.character?.asset) return false;
+    if (!cache || cache.actorId !== actor.id || cache.asset !== actor.character?.asset
+      || cache.standingCorrection !== actor.character.standingCorrection) return false;
     keyframeSummary = targetSummary(cache);
     setKeyframeChannels(cache.channels);
     const visible = keyframeLayout.lanes.length > 0;
@@ -863,7 +864,8 @@ export function initViewer(preview) {
 
   function applyTargetKeyframes(actor, frame) {
     const cache = targetKeyframeCache;
-    if (!cache || cache.actorId !== actor.id || cache.asset !== actor.character?.asset) return false;
+    if (!cache || cache.actorId !== actor.id || cache.asset !== actor.character?.asset
+      || cache.standingCorrection !== actor.character.standingCorrection) return false;
     if (!Number.isFinite(frame) || frame < 0 || frame >= cache.frames) return false;
     const data = { positions: cache.positions, rotations: cache.rotations, scales: cache.scales };
     for (let i = 0; i < cache.nodes.length; i++) {
@@ -906,6 +908,7 @@ export function initViewer(preview) {
     if (!actor || !entry || targetKeyframeBusy) return;
     const frames = Number(entry.motion?.frames ?? state.meta?.num_frames ?? 0);
     if (frames < 2) return;
+    const standingCorrection = entry.standingCorrection;
     const controller = new AbortController();
     targetKeyframeController?.abort();
     targetKeyframeController = controller;
@@ -915,7 +918,7 @@ export function initViewer(preview) {
     $("btnKeyframes").disabled = true;
     setKeyframeButtonText(m("keyframes.computing"));
     const isCurrent = () => !controller.signal.aborted && targetKeyframeController === controller
-      && actor.character === entry;
+      && actor.character === entry && entry.standingCorrection === standingCorrection;
     let baked = null;
     try {
       baked = await bakeTargetMotion(entry, { isCurrent });
@@ -923,7 +926,7 @@ export function initViewer(preview) {
       if (!isCurrent()) return;
       const channels = buildTargetChannels(baked, reduced.framesByNode);
       targetKeyframeCache = {
-        actorId: actor.id, asset: entry.asset, nodes: baked.nodes,
+        actorId: actor.id, asset: entry.asset, standingCorrection, nodes: baked.nodes,
         positions: baked.positions, rotations: baked.rotations, scales: baked.scales,
         framesByNode: reduced.framesByNode, channels, frames,
         rootBoneNode: baked.rootBoneNode, lowerFrames: reduced.lowerFrames,
@@ -2367,10 +2370,12 @@ export function initViewer(preview) {
       if (entry?.asset.kind !== "fbx" || (profile === "retarget_fbx"
         ? entry.asset.profile === "custom" && !entry.poseOffsets?.retarget
         : entry.asset.profile !== profile)) return null;
+      const cache = targetKeyframeCache?.actorId === actor.id && targetKeyframeCache.asset === entry.asset
+        ? targetKeyframeCache : entry.targetKeyframeCache;
       return { asset:entry.asset, libraryId:entry.libraryId, motion:entry.motion, poseOffsets:entry.poseOffsets,
+        standingCorrection:entry.standingCorrection,
         sceneTrack:actor.sceneTrack, sourceStart:sourceStart(actor.meta),
-        keyframeCache: targetKeyframeCache?.actorId === actor.id && targetKeyframeCache.asset === entry.asset
-          ? targetKeyframeCache : entry.targetKeyframeCache ?? null };
+        keyframeCache: cache?.standingCorrection === entry.standingCorrection ? cache ?? null : null };
     },
     getRetargetActors(people) {
       const selected = new Set(people.map(String));

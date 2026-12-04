@@ -11,6 +11,7 @@ import { TARGET_KEYFRAME_DEFAULTS } from './target-keyframes.js';
 const FORMAT_STORAGE = "flowhmr-export-format";
 const SKIN_STORAGE = "flowhmr-fbx-with-skin";
 const POSE_STORAGE = "flowhmr-fbx-first-pose";
+const STANDING_STORAGE = "flowhmr-export-standing-pose";
 const CAMERA_FORMATS = ['flowhmr', 'vmd', 'npz'];
 
 export function initMotionExport(getBodyVariant, viewer) {
@@ -24,6 +25,8 @@ export function initMotionExport(getBodyVariant, viewer) {
   const includeCamera = $('includeCamera');
   const previewBip = $('previewBip');
   const bvhTpose = $('bvhTpose');
+  const standingPose = $('standingPose');
+  standingPose.addEventListener('change', () => localStorage.setItem(STANDING_STORAGE, standingPose.checked ? 'on' : 'off'));
   const bvhAsMax = $('bvhAsMax'), bipAsMax = $('bipAsMax');
   bvhTpose.checked = localStorage.getItem('flowhmr-bvh-tpose') === 'on';
   const formats = [...format.options];
@@ -83,9 +86,13 @@ export function initMotionExport(getBodyVariant, viewer) {
     const profile = format.value;
     const mixamo = profile === "mixamo", metahuman = profile === "metahuman";
     const currentFbx = profile === "retarget_fbx";
+    show('standingPoseOption', currentFbx);
+    standingPose.disabled = !!pending;
     const singlePerson = currentFbx || metahuman || profile === "maya_adv";
     selectMode(singlePerson);
     const actor = mixamo || metahuman || currentFbx ? fbxActor(profile) : null;
+    const savedStanding = localStorage.getItem(STANDING_STORAGE);
+    standingPose.checked = savedStanding === null ? actor?.asset.profile === "metahuman" : savedStanding === "on";
     const useActor = actor && (!mixamo || mixamoRig.value !== "generic");
     show("mixamoRigOptions", mixamo && !!actor);
     if (mixamo && actor) setText(mixamoCharacter, m("export.fbx_target", { name: actor.asset.name }));
@@ -329,7 +336,7 @@ export function initMotionExport(getBodyVariant, viewer) {
         exported = await makeVmd(vmdActors, result.filename, targetVmd, operation.signal);
       } else {
         const { bakeTargetFbx } = await import("./retarget-fbx.js");
-        const baked = await bakeTargetFbx(actor, operation.signal, profile);
+        const baked = await bakeTargetFbx(actor, operation.signal, profile, profile === "retarget_fbx" && standingPose.checked);
         const offersSkin = profile === "mixamo" || profile === "retarget_fbx";
         const withSkin = offersSkin && skin.checked;
         if (offersSkin) localStorage.setItem(SKIN_STORAGE, withSkin ? "on" : "off");

@@ -180,3 +180,37 @@ class CurrentFbxTest(unittest.TestCase):
         self.assertEqual((code, error["error_code"]), (400, "target_fbx_one_character"))
         code, _, _, error = self.post_export("person=2", headers={"Origin": "https://example.invalid"})
         self.assertEqual((code, error["error_code"]), (403, "target_fbx_local_only"))
+
+    def test_standing_correction_requires_a_bone_mapping(self):
+        self.create_template()
+        code, _, _, error = self.post_export("person=2&standing_pose=1", data=self.payload())
+        self.assertEqual((code, error["error_code"]), (422, "standing_pose_mapping"))
+
+    def test_standing_preview_returns_world_rotations_for_active_tracks(self):
+        from scipy.spatial.transform import Rotation
+
+        directory = self.root / "solo"
+        directory.mkdir()
+        np.savez(directory / "motion.npz", trans=np.zeros((2, 3)), mocap_framerate=30,
+                 valid_frames=[True, False])
+        samples = np.zeros((3, 10, 7), dtype="<f4")
+        samples[..., 6] = 1.
+        samples[..., :3] = [
+            [0, 1., 0], [0, 1.2, 0], [0, 1.45, 0], [0, 1.60, 0],
+            [.10, 1., 0], [.10, .60, 0], [.10, .20, 0],
+            [-.10, 1., 0], [-.10, .60, 0], [-.10, .20, 0],
+        ]
+        samples[1:, [5, 8], 2] = .09
+        samples[1:, 3, 3:] = Rotation.from_euler("x", 30, degrees=True).as_quat()
+        with patch.dict(server.JOBS, {"solo": {"status": "done"}}):
+            with self.client.post("/api/jobs/solo/standing-preview?neck=1", data=samples.tobytes(),
+                                  content_type="application/octet-stream") as response:
+                self.assertEqual(response.status_code, 200)
+                tracks = json.loads(response.headers["X-FlowHMR-Standing-Tracks"])
+                result = np.frombuffer(response.data, dtype="<f4").reshape(2, -1)
+        self.assertEqual(tracks, list(range(10)))
+        self.assertGreater(result[0, 0], .01)
+        self.assertEqual(result[1, 0], 0.)
+        head = 1 + tracks.index(3) * 4
+        pitch = Rotation.from_quat(result[:, head:head+4]).as_euler("xyz", degrees=True)[:, 0]
+        np.testing.assert_allclose(pitch, [4., 30.], atol=.01)
